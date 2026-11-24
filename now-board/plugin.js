@@ -1,0 +1,1413 @@
+// Now board: Buzz plugin API v1 module, Highwind's own (not vendored).
+// Renders the "Now" page from the snapshot the VPS publisher writes as the canvas
+// (kind 40100) of the private `now-board` channel. Format: ops/now-board/SNAPSHOT.md.
+// Read-mostly. The only writes are messages the viewer confirms first: a lane nudge,
+// an agent nudge (a mention) or a Needs-you answer. No host commands, keys or storage.
+
+export const inject = ["react", "pages", "relay"];
+
+export const CHANNEL = "1b0705f2-5147-4907-a42c-ee99db280ce5";
+const CANVAS_KIND = 40100;
+const SNAPSHOT_VERSION = 1;
+const LOG_PREFIX = "[now-board]";
+// Older than this, the page shows the grey "board stale since" banner.
+export const STALE_SECONDS = 180;
+// The publisher writes every 60 s; re-read at that pace in case a live event is missed.
+const REREAD_MS = 60_000;
+// Ages are computed from absolute times, so the page re-renders on a clock.
+const TICK_MS = 30_000;
+const READ_TIMEOUT_MS = 15_000;
+// A nudge or answer is one line; longer text belongs in a real message.
+const MAX_POST_CHARS = 500;
+// Tabs of later phases appear when the publisher starts writing their key.
+const TABS = [
+  { key: "now", title: "Now" },
+  { key: "shipping", title: "Shipping" },
+  { key: "health", title: "Health" },
+  { key: "pipeline", title: "Pipeline" },
+];
+
+// ---------------------------------------------------------------- pure helpers
+
+const isObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+const list = (value) => (Array.isArray(value) ? value.filter(isObject) : []);
+const words = (value) => (typeof value === "string" ? value : value == null ? "" : String(value));
+
+/** True for a canvas event of the now-board channel. */
+export function isBoardEvent(event, channel = CHANNEL) {
+  return (
+    isObject(event) &&
+    event.kind === CANVAS_KIND &&
+    Array.isArray(event.tags) &&
+    event.tags.some((tag) => Array.isArray(tag) && tag[0] === "h" && tag[1] === channel)
+  );
+}
+
+/** Later created_at wins; ties go to the lower id, as the host's own `newer` does. */
+export function isNewer(candidate, current) {
+  if (!current) return true;
+  if (candidate.created_at !== current.created_at) return candidate.created_at > current.created_at;
+  return candidate.id < current.id;
+}
+
+/** Newest board event among `events`, or undefined. */
+export function newestBoardEvent(events, channel = CHANNEL) {
+  let best;
+  for (const event of events ?? []) if (isBoardEvent(event, channel) && isNewer(event, best)) best = event;
+  return best;
+}
+
+/** Parse canvas content. Returns `{ snapshot }` or `{ error }`; never throws. */
+export function parseSnapshot(content) {
+  let value;
+  try {
+    value = JSON.parse(content);
+  } catch {
+    return { error: "the latest board is not valid JSON" };
+  }
+  if (!isObject(value)) return { error: "the latest board is not a JSON object" };
+  if (value.v !== SNAPSHOT_VERSION) return { error: `the latest board has an unknown format (v ${String(value.v)})` };
+  if (!isObject(value.now)) return { error: "the latest board has no `now` part" };
+  return { snapshot: value };
+}
+
+/** Stuck rows first; otherwise the publisher's order is kept. */
+export function stuckFirst(rows) {
+  return list(rows)
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => Number(!!b.row.stuck) - Number(!!a.row.stuck) || a.index - b.index)
+    .map(({ row }) => row);
+}
+
+/** An agent counts as stuck when it says so or any of its jobs is stuck. */
+export function agentStuck(agent) {
+  return agent?.state === "stuck" || list(agent?.jobs).some((job) => job.stuck);
+}
+
+export function agentsStuckFirst(agents) {
+  return stuckFirst(list(agents).map((agent) => ({ ...agent, stuck: agentStuck(agent) })));
+}
+
+/** Seconds as a short age: 45s, 12m, 3h 5m, 2d 4h. */
+export function formatAge(seconds) {
+  if (!Number.isFinite(seconds)) return "?";
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
+}
+
+/** Age of an absolute Unix-seconds time, or "" when the time is missing. */
+export function ageSince(at, nowSeconds) {
+  return Number.isFinite(at) ? formatAge(nowSeconds - at) : "";
+}
+
+/** When a Needs-you item was asked: "asked 11-17" when only its day is known (`asked_date`), else "12m ago". */
+export function askedLabel(item, nowSeconds) {
+  const day = typeof item?.asked_date === "string" ? item.asked_date.match(/^\d{4}-(\d{2})-(\d{2})$/) : null;
+  if (day) return `asked ${day[1]}-${day[2]}`;
+  const age = ageSince(item?.asked_at, nowSeconds);
+  return age ? `${age} ago` : "";
+}
+
+/** HH:MM in the viewer's time zone. */
+export function clockTime(at) {
+  if (!Number.isFinite(at)) return "?";
+  const date = new Date(at * 1000);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+/** When the board went stale (Unix seconds), or null while it is fresh. */
+export function staleSince(snapshot, nowSeconds) {
+  const at = snapshot?.generated_at;
+  if (!Number.isFinite(at)) return null;
+  return nowSeconds - at > STALE_SECONDS ? at : null;
+}
+
+/** Tabs to show: Now always, a later tab only when the snapshot has its key (not null). */
+export function tabsFor(snapshot) {
+  return TABS.filter((tab) => tab.key === "now" || (isObject(snapshot) && snapshot[tab.key] != null));
+}
+
+/** Only http(s) links open; anything else in a snapshot is shown as plain text. */
+export function safeUrl(url) {
+  if (typeof url !== "string") return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- shipping helpers
+
+// Releases are cut on Eastern time (02:00 ET), so release times are shown in ET.
+const RELEASE_TZ = "America/New_York";
+// Same workspace the publisher links panes to (ops/now-board/now-board-publish LINEAR_WS).
+const LINEAR_ISSUE = "https://linear.app/syntropickelc/issue/";
+const WEEK = 7 * 86400;
+
+/** The four release groups, in the order the Shipping tab shows them. */
+export const RELEASE_GROUPS = [
+  { key: "stuck", title: "Stuck in CI or the merge queue" },
+  { key: "waiting", title: "Merged, waiting for the next release (02:00 ET)" },
+  { key: "switch_off", title: "Released but behind a switch that is off" },
+  { key: "released", title: "Released (last 3 days)" },
+];
+
+/** A ticket's link: the snapshot's own url when it is http(s), else its Linear page for SYN-n / SYN3-n. */
+export function ticketUrl(ticket, url) {
+  const own = safeUrl(url);
+  if (own) return own;
+  const id = words(ticket).trim();
+  return /^SYN\d*-\d+$/.test(id) ? `${LINEAR_ISSUE}${id}` : null;
+}
+
+function etParts(at) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: RELEASE_TZ, hourCycle: "h23", hour: "2-digit", minute: "2-digit", weekday: "short", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date(at * 1000));
+  return Object.fromEntries(parts.map((p) => [p.type, p.value]));
+}
+
+/** "11-18" (month-day in ET), or "" when the time is missing. */
+export function etDay(at) {
+  if (!Number.isFinite(at)) return "";
+  const p = etParts(at);
+  return `${p.month}-${p.day}`;
+}
+
+/** "02:00 Thu" in ET; a time more than a week from `nowSeconds` also gets its day ("02:00 Thu 11-05"). */
+export function releaseWhen(at, nowSeconds) {
+  if (!Number.isFinite(at)) return "?";
+  const p = etParts(at);
+  const far = Number.isFinite(nowSeconds) && Math.abs(nowSeconds - at) >= WEEK;
+  return `${p.hour}:${p.minute} ${p.weekday}${far ? ` ${p.month}-${p.day}` : ""}`;
+}
+
+/** The release header lines: { last, next }. `next` is null when the snapshot has no next release. */
+export function releaseLabels(release, nowSeconds) {
+  const last = isObject(release?.last) ? release.last : null;
+  const why = words(last?.why).trim();
+  const when = last ? `${releaseWhen(last.at, nowSeconds)}${why ? ` (${why})` : ""}` : "";
+  const outcome = words(last?.outcome) || "released";
+  const lastLine = !last
+    ? "No release yet"
+    : outcome === "released"
+      ? `Last release ${words(last.tag) || "?"} · ${when}`
+      : `Last release ${outcome}: ${words(last.tag) || "?"} · ${when}`;
+  const next = isObject(release?.next) ? release.next : null;
+  const nextLine = next
+    ? `Next: ${words(next.tag) || "next tag"}${next.tag_guess === true ? " (expected)" : ""} at ${releaseWhen(next.at, nowSeconds)}`
+    : null;
+  return { last: lastLine, next: nextLine };
+}
+
+/** How many rows of a group were cut to fit the board (the "and N more"), 0 when none. */
+export function moreCount(rows, count) {
+  const shown = list(rows).length;
+  return Number.isFinite(count) && count > shown ? count - shown : 0;
+}
+
+/** A switch's words: "switch billing_v2 hidden", or "switch billing_v2: state unknown". */
+export function switchLabel(sw) {
+  if (!isObject(sw)) return "";
+  const key = words(sw.key) || "?";
+  return ["hidden", "pilot", "live"].includes(sw.state) ? `switch ${key} ${sw.state}` : `switch ${key}: state unknown`;
+}
+
+/** The release words of one PR row, by group: stuck why + time, expected tag, switch, or actual tag. */
+export function prReleaseLabel(group, pr, release, nowSeconds) {
+  const next = isObject(release?.next) ? release.next : null;
+  if (group === "stuck") {
+    const since = ageSince(pr?.since, nowSeconds);
+    return [words(pr?.why) ? `stuck: ${words(pr.why)}` : "stuck", since ? `for ${since}` : ""].filter(Boolean).join(" ");
+  }
+  if (group === "waiting") {
+    if (words(pr?.release)) return `in ${pr.release}`;
+    return next?.tag ? `in ${next.tag}${next.tag_guess === true ? " (expected)" : ""}` : "in the next release";
+  }
+  const tag = words(pr?.release) ? `in ${pr.release}` : "released";
+  const when = Number.isFinite(pr?.release_at) ? releaseWhen(pr.release_at, nowSeconds) : "";
+  return joinDots([tag, when, group === "switch_off" ? switchLabel(pr?.switch) || "switch: state unknown" : ""]);
+}
+
+/** The status separator, glued with no-break spaces so a wrapped line never starts or ends with a dot. */
+export const SEP = "\u00a0·\u00a0";
+
+/** Join the present (non-empty) items with SEP: no leading, trailing or doubled dots. */
+export function joinDots(items) {
+  return items.filter((x) => x != null && x !== false && x !== "").join(SEP);
+}
+
+/** "4 of 6 parts shipped", "no linked parts" when there are none, or "parts unknown". */
+export function partsText(parts) {
+  const shipped = parts?.shipped;
+  const total = parts?.total;
+  if (!Number.isFinite(total)) return "parts unknown";
+  if (total === 0) return "no linked parts";
+  return `${Number.isFinite(shipped) ? shipped : "?"} of ${total} part${total === 1 ? "" : "s"} shipped`;
+}
+
+/** The customer reply badge: "replied 11-18", "reply pending", "not replied", … */
+export function repliedLabel(replied) {
+  switch (replied?.state) {
+    case "sent": {
+      const day = etDay(replied.at);
+      return day ? `replied ${day}` : "replied";
+    }
+    case "awaiting":
+      return "reply pending";
+    case "skipped":
+      return "no reply sent (skipped)";
+    case "rejected":
+      return "reply rejected";
+    default:
+      return "not replied";
+  }
+}
+
+/** The live badge: "live", "partly live", "behind a switch", "not live" or "live: unknown". */
+export function liveLabel(live) {
+  return ["live", "partly live", "behind a switch", "not live"].includes(live) ? live : "live: unknown";
+}
+
+/** A part's live words: "live", its switch when it is behind one, "not live yet" when shipped, else none. */
+export function partLiveLabel(item) {
+  if (item?.live === true) return "live";
+  if (isObject(item?.switch)) return switchLabel(item.switch);
+  return item?.done === true ? "not live yet" : "";
+}
+
+/** A customer row's stage words, or "" when a badge already says it ("replied 11-18" with stage "replied"). */
+export function stageText(item) {
+  const stage = words(item?.stage).trim();
+  if (!stage) return "";
+  const said = [liveLabel(item?.live), repliedLabel(item?.replied)].map((b) => b.toLowerCase());
+  return said.some((b) => b.includes(stage.toLowerCase())) ? "" : stage;
+}
+
+const isShippingError = (e) => /^(release|shipping|customers|linear)/.test(words(e?.source));
+
+/** Top-level errors that belong on the Shipping tab, as plain lines. */
+export function shippingErrors(errors) {
+  return list(errors)
+    .filter(isShippingError)
+    .map((e) => `${words(e.source) === "release flags" ? "Switch state unknown" : words(e.source)}: ${words(e.error)}`);
+}
+
+function oneLine(text) {
+  const value = words(text).replace(/\s+/g, " ").trim();
+  if (!value) throw new Error("Write a message first");
+  if (value.length > MAX_POST_CHARS) throw new Error(`Keep it under ${MAX_POST_CHARS} characters`);
+  return value;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** A lane nudge: posted in the now-board channel; the publisher relays it to lane-say. */
+export function laneNudge(lane, text) {
+  if (!/^[a-z0-9-]+$/.test(words(lane?.lane))) throw new Error("This lane has no id");
+  return { channel: CHANNEL, room: "now-board", content: `nudge ${lane.lane} ${oneLine(text)}`, mentions: [] };
+}
+
+/** An agent nudge: a mention of the agent in its room. */
+export function agentNudge(agent, rooms, text) {
+  const channel = isObject(rooms) ? rooms[agent?.room] : undefined;
+  if (!channel) throw new Error(`No room for ${words(agent?.name) || "this agent"}`);
+  if (!HEX64.test(words(agent?.pubkey))) throw new Error(`No key for ${words(agent?.name) || "this agent"}`);
+  return { channel, room: agent.room, content: `@${agent.name} ${oneLine(text)}`, mentions: [agent.pubkey] };
+}
+
+/**
+ * A decision's options with their text: [{ key, text, recommended }]. A bare letter (the old
+ * format) or an option without text is dropped, so no button ever offers a letter alone.
+ */
+export function decisionOptions(item) {
+  // A decision cut to fit the board offers no letters: the confirm could not show all a letter approves.
+  if (item?.cut === true) return [];
+  return list(item?.options)
+    .filter((o) => /^[a-h]$/.test(words(o.key)) && words(o.text).trim())
+    .map((o) => ({ key: o.key, text: words(o.text).trim(), recommended: o.recommended === true }));
+}
+
+/** Reply codes beyond the letters ("463 done"), each with the sentence that says what it means. */
+export function decisionReplies(item) {
+  return list(item?.replies)
+    .filter((r) => words(r.code).trim())
+    .map((r) => ({ code: words(r.code).trim(), hint: words(r.hint).trim() }));
+}
+
+/** A short button label: the option's first line, cut to `max` characters. */
+export function shortLabel(text, max = 48) {
+  const first = words(text).split("\n")[0].trim();
+  return first.length <= max ? first : `${first.slice(0, max - 1).trimEnd()}…`;
+}
+
+/**
+ * A Needs-you answer: the reply template with `<answer>` filled in, posted where it asks.
+ * `confirm` says exactly what is sent and, for an option letter, what that option approves.
+ * A lone letter that names no option of the item is refused: it would approve nothing known.
+ */
+export function needsYouAnswer(item, rooms, answer) {
+  const reply = item?.reply;
+  if (!isObject(reply) || typeof reply.template !== "string") throw new Error("This item takes no answer here");
+  const channel = isObject(rooms) ? rooms[reply.room] : undefined;
+  if (!channel) throw new Error(`No room "${words(reply.room)}" in the board`);
+  const value = oneLine(answer);
+  const option = /^[a-h]$/i.test(value) ? decisionOptions(item).find((o) => o.key === value.toLowerCase()) : null;
+  if (/^[a-h]$/i.test(value) && !option) {
+    throw new Error(`No option (${value}) on this item here: write the answer out, or answer in Tifa's chat`);
+  }
+  const filled = reply.template.includes("<answer>")
+    ? reply.template.replace("<answer>", option ? option.key : value)
+    : `${reply.template} ${option ? option.key : value}`;
+  const content = oneLine(filled);
+  const mentions = HEX64.test(words(reply.mention)) ? [reply.mention] : [];
+  const to = words(reply.to) ? `${words(reply.to)} (${reply.room})` : reply.room;
+  const code = decisionReplies(item).find((r) => r.code === value);
+  const confirm = option
+    ? `Send "${content}" to ${to}: (${option.key}) ${option.text}?`
+    : code?.hint
+      ? `Send "${content}" to ${to}? ${code.hint}`
+      : `Send "${content}" to ${to}?`;
+  return { channel, room: reply.room, content, mentions, confirm };
+}
+
+/**
+ * Ask, then post as the viewer. Returns { status: "sent" | "not sent" | "failed", error? }.
+ * `confirm` gets the post's own wording when it has one; a declined confirm posts nothing.
+ */
+export function confirmAndPost(session, post, confirm) {
+  const question = words(post.confirm) || `Post to ${post.room}: "${post.content}"?`;
+  if (!confirm(question)) return { status: "not sent" };
+  try {
+    if (!session?.messages?.send) throw new Error("Buzz is not connected");
+    session.messages.send(post.channel, post.content, post.mentions);
+    return { status: "sent" };
+  } catch (error) {
+    console.warn(`${LOG_PREFIX} post failed`, { room: post.room, error });
+    return { status: "failed", error: error?.message ?? String(error) };
+  }
+}
+
+// ---------------------------------------------------------------- mission control helpers
+
+/** "8:14 PM" in ET, or "?" when the time is missing. */
+export function etClock(at) {
+  if (!Number.isFinite(at)) return "?";
+  return new Intl.DateTimeFormat("en-US", { timeZone: RELEASE_TZ, hour: "numeric", minute: "2-digit" }).format(new Date(at * 1000));
+}
+
+const decisionsOf = (board) => list(board?.needs_you).filter((item) => item.kind === "decision");
+
+/** Every agent on the board, stuck flag set: core, then others, then the idle names as idle agents. */
+export function allAgents(board) {
+  const known = [...agentsStuckFirst(board?.core), ...agentsStuckFirst(board?.others)];
+  const names = new Set(known.map((a) => words(a.name)));
+  const idle = (Array.isArray(board?.idle) ? board.idle : []).map(words).filter((name) => name && !names.has(name));
+  return [...known, ...idle.map((name) => ({ name, state: "idle", jobs: [], stuck: false }))];
+}
+
+/** An agent's tone: bad (stuck), warn (a blocked job), run (working) or idle. */
+export function agentTone(agent) {
+  if (agentStuck(agent)) return "bad";
+  const jobs = list(agent?.jobs);
+  if (jobs.some((job) => job.stage === "blocked")) return "warn";
+  return agent?.state === "working" || jobs.length ? "run" : "idle";
+}
+
+/** One job as words: ref · title · stage age, and why when stuck. */
+export function jobLine(job, nowSeconds) {
+  const age = ageSince(job?.since, nowSeconds);
+  return joinDots([
+    words(job?.ref),
+    words(job?.title),
+    words(job?.stage) ? `${words(job.stage)}${age ? ` ${age}` : ""}` : "",
+    job?.stuck && words(job?.why) ? `stuck: ${words(job.why)}` : "",
+    words(job?.next) ? `next: ${words(job.next)}` : "",
+  ]);
+}
+
+/** An agent tile's status line: its first job (stuck first) and how many more, else what it last did. */
+export function agentLine(agent, nowSeconds) {
+  const jobs = stuckFirst(agent?.jobs);
+  if (jobs.length) return `${jobLine(jobs[0], nowSeconds)}${jobs.length > 1 ? ` (+${jobs.length - 1} more)` : ""}`;
+  const last = isObject(agent?.last) ? agent.last : null;
+  return last?.title ? `idle, last did ${words(last.title)} at ${clockTime(last.at)}` : "idle";
+}
+
+/** A lane slot: tone bad (stuck), build (working), held (a card, not started) or free; label and full title. */
+export function laneSlot(pane, nowSeconds) {
+  const ticket = words(pane?.ticket);
+  const held = !!ticket && (!pane?.working || pane?.stage === "waiting");
+  const tone = pane?.stuck ? "bad" : pane?.working && !held ? "build" : held ? "held" : "free";
+  const age = ageSince(pane?.since, nowSeconds);
+  const title = joinDots([
+    words(pane?.pane),
+    [ticket, words(pane?.title)].filter(Boolean).join(" "),
+    words(pane?.stage) ? `${words(pane.stage)}${age ? ` ${age}` : ""}` : pane?.working ? "working" : "idle",
+    words(pane?.next) ? `next: ${words(pane.next)}` : "",
+    pane?.stuck && words(pane?.why) ? `stuck: ${words(pane.why)}` : "",
+  ]);
+  return { id: words(pane?.pane) || "?", label: ticket || (pane?.working ? words(pane?.stage) || "working" : "free"), tone, title };
+}
+
+const CI_QUEUE = /queue/;
+
+/** The six header stats, in the mockup's order: { key, label, value, sub, tone }. Missing data shows "—". */
+export function statCards(snapshot, nowSeconds) {
+  const board = isObject(snapshot?.now) ? snapshot.now : {};
+  const decisions = decisionsOf(board);
+  const pages = list(board.needs_you).length - decisions.length;
+  const agents = allAgents(board);
+  const active = agents.filter((a) => agentTone(a) !== "idle");
+  const stuck = agents.filter((a) => a.stuck).length;
+  const jobs = agents.flatMap((a) => list(a.jobs));
+  const cards = jobs.filter((job) => /^t_/.test(words(job.ref)));
+  const held = cards.filter((job) => job.stuck || job.stage === "blocked").length;
+  const prs = list(board.lanes).flatMap((lane) => list(lane.prs));
+  const release = isObject(snapshot?.shipping?.release) ? snapshot.shipping.release : null;
+  const failing = prs.filter((pr) => pr.checks === "failing" || pr.stuck).length + list(release?.stuck).length;
+  const running = prs.filter((pr) => pr.checks === "running").length;
+  const queued = prs.filter((pr) => CI_QUEUE.test(words(pr.merge))).length;
+  const today = etDay(nowSeconds);
+  const releasedToday = (rows) => list(rows).filter((pr) => Number.isFinite(pr.release_at) && etDay(pr.release_at) === today).length;
+  const released = release ? releasedToday(release.released) + releasedToday(release.switch_off) : null;
+  return [
+    { key: "needs", label: "Needs you", value: String(decisions.length), tone: decisions.length ? "amb" : "",
+      sub: joinDots([`decision${decisions.length === 1 ? "" : "s"} open`, pages ? `${pages} page${pages === 1 ? "" : "s"}` : ""]) },
+    { key: "agents", label: "Agents active", value: String(active.length), of: String(agents.length), tone: "",
+      sub: joinDots([`${stuck} stuck`, `${agents.length - active.length} idle`]) },
+    { key: "board", label: "Board", value: String(cards.length), tone: "", sub: joinDots(["cards running", held ? `${held} blocked or stuck` : ""]) },
+    { key: "cpu", label: "VPS CPU", value: "—", tone: "", sub: "not in the board snapshot" },
+    { key: "ci", label: "CRM CI", value: failing ? "failing" : running ? "running" : "green", tone: failing ? "red" : running ? "amb" : "grn",
+      sub: failing ? `${failing} PR${failing === 1 ? "" : "s"} failing or stuck` : queued ? `${queued} in the merge queue` : "queue empty" },
+    { key: "released", label: "Released today", value: released == null ? "—" : String(released), tone: "",
+      sub: release ? `${releasedToday(release.switch_off)} behind a switch` : "no shipping part" },
+  ];
+}
+
+/** The live feed: merges and closed tickets today, the last release, pages and stuck PRs, newest first. */
+export function feedEvents(snapshot, max = 40) {
+  const board = isObject(snapshot?.now) ? snapshot.now : {};
+  const events = [];
+  const byAgent = isObject(board.done_today?.by_agent) ? board.done_today.by_agent : {};
+  for (const [name, rows] of Object.entries(byAgent)) {
+    for (const row of list(rows)) {
+      const what = joinDots([words(row.ref), words(row.title)]);
+      events.push({ at: row.at, tone: "grn", url: row.url, text: name === "Closed tickets" ? `closed ${what}` : `${name} merged ${what}` });
+    }
+  }
+  const last = snapshot?.shipping?.release?.last;
+  if (isObject(last)) {
+    const outcome = words(last.outcome) || "released";
+    events.push({ at: last.at, tone: outcome === "released" ? "grn" : "amb", text: `release ${words(last.tag) || "?"} ${outcome}${words(last.why) ? ` (${words(last.why)})` : ""}` });
+  }
+  for (const item of list(board.needs_you)) {
+    if (item.kind !== "decision") events.push({ at: item.asked_at, tone: "red", text: `${words(item.kind) || "page"} from ${words(item.from) || "?"}: ${words(item.summary) || words(item.question)}` });
+  }
+  for (const lane of list(board.lanes)) {
+    for (const pr of list(lane.prs)) if (pr.stuck) events.push({ at: pr.since, tone: "red", url: pr.url, text: `#${words(pr.number)} stuck: ${words(pr.why) || "stuck"}` });
+  }
+  return events
+    .filter((event) => Number.isFinite(event.at))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, max);
+}
+
+/**
+ * Decision panel state: the focused card, the picked answer per item id, and what this board sent.
+ * Actions: move (delta, count), pick (id, answer; the same answer again un-picks), recommended (items),
+ * sent (entries, at).
+ */
+export const DECISIONS_START = Object.freeze({ focus: 0, picks: Object.freeze({}), answered: Object.freeze([]) });
+
+export function decisionsReducer(state, action) {
+  switch (action.type) {
+    case "move": {
+      const count = Math.max(0, action.count);
+      return count ? { ...state, focus: Math.min(count - 1, Math.max(0, state.focus + action.delta)) } : state;
+    }
+    case "pick": {
+      const answer = words(action.answer);
+      const picks = { ...state.picks };
+      if (!answer.trim() || (picks[action.id] === answer && !action.typed)) delete picks[action.id];
+      else picks[action.id] = answer;
+      return { ...state, picks };
+    }
+    case "recommended": {
+      const picks = { ...state.picks };
+      for (const item of list(action.items)) {
+        const rec = decisionOptions(item).find((o) => o.recommended);
+        if (rec && isObject(item.reply)) picks[words(item.id)] = rec.key;
+      }
+      return { ...state, picks };
+    }
+    case "sent": {
+      const picks = { ...state.picks };
+      for (const entry of action.entries) delete picks[entry.id];
+      return { ...state, picks, answered: [...action.entries.map((e) => ({ ...e, at: action.at })), ...state.answered] };
+    }
+    default:
+      return state;
+  }
+}
+
+/**
+ * Send every picked answer: each is built with needsYouAnswer (one bad answer sends none), one confirm
+ * lists them all, then each posts in order as the viewer. Returns { status, sent: [{ id, num, content }], error? }.
+ */
+export function sendAnswers(session, items, rooms, picks, confirm) {
+  const posts = [];
+  for (const item of list(items)) {
+    const answer = picks?.[words(item.id)];
+    if (answer == null) continue;
+    try {
+      posts.push({ item, post: needsYouAnswer(item, rooms, answer) });
+    } catch (error) {
+      return { status: "failed", sent: [], error: `${item.num ? `#${words(item.num)}` : words(item.id)}: ${error.message}` };
+    }
+  }
+  if (!posts.length) return { status: "not sent", sent: [], error: "Pick an answer first" };
+  const question = posts.length === 1
+    ? posts[0].post.confirm
+    : `Send ${posts.length} answers?\n${posts.map(({ post }) => post.confirm).join("\n")}`;
+  if (!confirm(question)) return { status: "not sent", sent: [] };
+  const sent = [];
+  for (const { item, post } of posts) {
+    try {
+      if (!session?.messages?.send) throw new Error("Buzz is not connected");
+      session.messages.send(post.channel, post.content, post.mentions);
+      sent.push({ id: words(item.id), num: words(item.num), content: post.content, summary: words(item.summary) || words(item.question) });
+    } catch (error) {
+      console.warn(`${LOG_PREFIX} answer failed`, { room: post.room, error });
+      return { status: "failed", sent, error: `"${post.content}" not sent: ${error?.message ?? String(error)}` };
+    }
+  }
+  return { status: "sent", sent };
+}
+
+// ---------------------------------------------------------------- board state
+
+/**
+ * In-memory board: the newest accepted event and the last snapshot that parsed.
+ * A newer event that does not parse sets `error` and keeps the last good snapshot.
+ */
+export function createBoardStore() {
+  let state = Object.freeze({ snapshot: null, eventId: null, eventAt: null, error: null, readError: null, relay: "starting" });
+  let newest;
+  const listeners = new Set();
+  function publish(next) {
+    state = Object.freeze({ ...state, ...next });
+    listeners.forEach((listener) => listener());
+  }
+  return {
+    snapshot: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    accept(event) {
+      if (!isBoardEvent(event) || !isNewer(event, newest)) return false;
+      newest = event;
+      const parsed = parseSnapshot(event.content);
+      if (parsed.error) publish({ error: parsed.error });
+      else publish({ snapshot: parsed.snapshot, eventId: event.id, eventAt: event.created_at, error: null });
+      return true;
+    },
+    status(relay, error) {
+      if (relay !== state.relay || (error ?? null) !== state.readError) publish({ relay, readError: error ?? null });
+    },
+  };
+}
+
+async function readBoard(session, store, signal) {
+  try {
+    const events = await session.read([{ kinds: [CANVAS_KIND], "#h": [CHANNEL], limit: 1 }], {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]),
+    });
+    const event = newestBoardEvent(events);
+    if (event) store.accept(event);
+    store.status("ready", null);
+  } catch (error) {
+    if (signal.aborted) return;
+    console.warn(`${LOG_PREFIX} board not read`, { error });
+    store.status("ready", `board not read: ${error?.message ?? String(error)}`);
+  }
+}
+
+/**
+ * Follow the relay: read on ready and on each new session (generation), take live
+ * board events, and re-read every minute. Returns a disposer.
+ */
+export function followBoard(relay, store, timers = globalThis) {
+  let current;
+  let stopLive;
+  let controller;
+  function attach() {
+    const snap = relay.snapshot();
+    if (snap.status !== "ready") {
+      store.status(snap.status, snap.error ?? null);
+      return;
+    }
+    if (snap.session === current) return;
+    stopLive?.();
+    controller?.abort();
+    current = snap.session;
+    controller = new AbortController();
+    const signal = controller.signal;
+    stopLive = snap.session.subscribeLive((batch) => {
+      for (const event of batch?.events ?? []) if (isBoardEvent(event)) store.accept(event);
+    });
+    readBoard(snap.session, store, signal);
+  }
+  attach();
+  const stopRelay = relay.subscribe(attach);
+  const interval = timers.setInterval(() => {
+    const snap = relay.snapshot();
+    if (snap.status === "ready" && snap.session === current && controller) readBoard(current, store, controller.signal);
+  }, REREAD_MS);
+  return () => {
+    timers.clearInterval(interval);
+    stopRelay();
+    stopLive?.();
+    controller?.abort();
+  };
+}
+
+// ---------------------------------------------------------------- rendering
+
+const STYLE = {
+  card: { padding: "var(--space-3)", display: "grid", gap: "var(--space-2)", alignContent: "start" },
+  muted: { color: "var(--text-muted)", fontSize: "12px" },
+  row: { display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "baseline", padding: "2px 0" },
+  stuck: { color: "var(--danger)", fontWeight: 600 },
+  heading: { margin: 0, fontSize: "1.05em" },
+  bigHeading: { margin: 0, fontSize: "1.25em" },
+  form: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" },
+  badge: { padding: "0 var(--space-2)", borderRadius: "var(--radius-card)", background: "var(--surface-control)", fontSize: "12px" },
+  rows: { margin: 0, paddingLeft: "1em" },
+  // one item, two lines: what it is, then its status words (the same layout on every Shipping row)
+  item: { display: "grid", gap: "var(--space-1)", padding: "2px 0" },
+};
+
+export const MUTED = "#a9b9ca";
+export const PANEL = "#111821";
+
+export const MC_CSS = `
+.nb-mc{--bg:#0b0f14;--panel:${PANEL};--panel2:#16202b;--line:#223041;--txt:#d7e2ee;--mut:${MUTED};--grn:#3ddc97;--amb:#ffb547;--red:#ff5d6c;--blu:#5cb8ff;--vio:#b18cff;
+--text-muted:var(--mut);--danger:var(--red);--surface-control:var(--panel2);--border:var(--line);--radius-card:8px;--space-1:4px;--space-2:8px;--space-3:12px;--space-4:14px;
+background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;height:100%;overflow:auto;box-sizing:border-box;padding:14px;display:flex;flex-direction:column;gap:12px}
+.nb-mc *{box-sizing:border-box}
+.nb-mc a{color:var(--blu)}
+.nb-mc button,.nb-mc input{font:inherit;font-size:13px;color:var(--txt);background:#1b2836;border:1px solid var(--line);border-radius:7px;padding:4px 9px}
+.nb-mc button{cursor:pointer}
+.nb-mc .ui-card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.nb-mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+.nb-top{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}
+.nb-brand{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:0 14px 0 4px;border-right:1px solid var(--line)}
+.nb-brand b{font-size:15px;letter-spacing:.08em}
+.nb-brand span{color:var(--mut);font-size:12px}
+.nb-kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:128px;flex:1 1 128px}
+.nb-kpi .l{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.nb-kpi .v{font-size:19px;font-weight:600;margin-top:2px}
+.nb-kpi .v small{color:var(--mut);font-size:13px;font-weight:400}
+.nb-kpi .s{font-size:12px;color:var(--mut)}
+.nb-t-amb{color:var(--amb)}.nb-t-red{color:var(--red)}.nb-t-grn{color:var(--grn)}
+.nb-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;flex:none}
+.nb-dot.grn,.nb-dot.run,.nb-dot.build{background:var(--grn);box-shadow:0 0 8px var(--grn)}
+.nb-dot.amb,.nb-dot.warn,.nb-dot.held{background:var(--amb);box-shadow:0 0 8px var(--amb)}
+.nb-dot.red,.nb-dot.bad{background:var(--red);box-shadow:0 0 8px var(--red)}
+.nb-dot.idle,.nb-dot.free{background:#5a6b7e}
+.nb-note{color:var(--mut);font-size:12px}
+.nb-banner{padding:6px 12px;border-radius:8px;background:var(--panel2);color:var(--amb);font-size:13px}
+.nb-grid{display:grid;grid-template-columns:minmax(330px,1.15fr) minmax(300px,1fr);gap:12px;align-items:start;flex:1 0 auto}
+@media (max-width:900px){.nb-grid{grid-template-columns:1fr}.nb-dec-panel{max-height:75vh}}
+.nb-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.nb-ph{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid var(--line);background:var(--panel2)}
+.nb-ph h3{margin:0;font-size:12.5px;letter-spacing:.12em;text-transform:uppercase}
+.nb-ph .c{color:var(--mut);font-size:12px}
+.nb-tabs{display:flex;gap:4px;flex-wrap:wrap}
+.nb-mc .nb-tab{padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--mut);font-size:12px}
+.nb-mc .nb-tab[aria-pressed="true"]{color:var(--txt);border-color:var(--blu);background:#14304a;font-weight:600}
+.nb-dec-panel{display:flex;flex-direction:column;min-height:0;max-height:max(420px,calc(100vh - 150px));position:sticky;top:0}
+.nb-dec{flex:1 1 auto;min-height:0;overflow-y:auto;padding:8px;outline:none}
+.nb-d{border:1px solid var(--line);border-radius:9px;padding:10px 11px;margin-bottom:8px;background:#0e151d}
+.nb-d.foc{border-color:var(--blu)}
+.nb-d.done{opacity:.75}
+.nb-dh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px}
+.nb-num{font-weight:700;color:var(--blu)}
+.nb-tag{font-size:12px;padding:0 7px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+.nb-tag.page,.nb-tag.login{color:var(--red);border-color:#5a2730}
+.nb-age{margin-left:auto;color:var(--mut);font-size:12px}
+.nb-q{font-weight:600;margin:2px 0 6px;overflow-wrap:anywhere}
+.nb-d details{color:var(--mut);font-size:12.5px;margin-bottom:8px}
+.nb-d details summary{color:var(--blu);cursor:pointer}
+.nb-full{white-space:pre-wrap;overflow-wrap:anywhere}
+.nb-opts{display:grid;gap:6px}
+.nb-mc .nb-o{display:flex;gap:9px;align-items:flex-start;text-align:left;width:100%;border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:#111a24}
+.nb-mc .nb-o:hover{border-color:#3b5673}
+.nb-o .k{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-weight:700;background:#1b2836;color:var(--mut)}
+.nb-o.rec .k{background:#173a2c;color:var(--grn)}
+.nb-mc .nb-o.sel{border-color:var(--grn);background:#11261d}
+.nb-o.sel .k{background:var(--grn);color:#062014}
+.nb-o .x{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.nb-o small{display:block;color:var(--mut);font-size:12px}
+.nb-recb{font-size:12px;color:var(--grn);margin-left:6px;white-space:nowrap}
+.nb-other{display:flex;gap:9px;align-items:center}
+.nb-other input{flex:1;min-width:0}
+.nb-codes{display:flex;gap:6px;flex-wrap:wrap}
+.nb-foot{flex:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel2)}
+.nb-keys{color:var(--mut);font-size:12.5px}
+.nb-keys .nb-mono{color:var(--txt)}
+.nb-mc .nb-btn{background:#1a3d2e;border:1px solid var(--grn);color:var(--grn);padding:5px 12px;font-weight:600}
+.nb-mc .nb-btn:disabled{opacity:.6;cursor:default}
+.nb-right{display:grid;gap:12px;align-content:start;min-width:0}
+.nb-agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:7px;padding:9px}
+.nb-ag{border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:#0e151d;min-width:0}
+.nb-ag .n{font-weight:600;overflow-wrap:anywhere}
+.nb-ag .w{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+.nb-ag.run{border-color:#1f5a43}.nb-ag.warn{border-color:#6a4b17}.nb-ag.bad{border-color:#6a2430}
+.nb-ag details summary{color:var(--mut);font-size:12px;cursor:pointer}
+.nb-lanes{padding:9px;display:grid;gap:8px}
+.nb-lane{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#0e151d;display:grid;gap:6px}
+.nb-lane .t{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.nb-lane .t .c{color:var(--mut);font-size:12px}
+.nb-slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(70px,1fr));gap:4px}
+.nb-pn{min-height:38px;border-radius:5px;background:#18222e;border:1px solid var(--line);font-size:12px;line-height:1.25;padding:3px 4px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;color:var(--mut);overflow-wrap:anywhere}
+.nb-pn.build{background:#11301f;border-color:#2b6b4b;color:var(--grn)}
+.nb-pn.held{background:#2a2410;border-color:#6a5520;color:var(--amb)}
+.nb-pn.bad{background:#2e1218;border-color:#6a2430;color:var(--red)}
+.nb-rows{margin:0;padding-left:1em;display:grid;gap:2px;font-size:12.5px}
+.nb-rows .bad{color:var(--red);font-weight:600}
+.nb-feed{padding:6px 10px;max-height:240px;overflow-y:auto}
+.nb-ev{display:flex;gap:8px;padding:5px 0;border-bottom:1px dashed #1c2836;font-size:12.5px}
+.nb-ev .tm{color:var(--mut);width:64px;flex:none}
+.nb-ev .tx{overflow-wrap:anywhere;min-width:0}
+.nb-post{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.nb-post input{flex:1 1 140px;min-width:0}
+.nb-empty{color:var(--mut);font-size:12.5px;padding:8px}
+.nb-ship{display:grid;gap:12px}
+`;
+
+function createComponents(React, deps) {
+  const h = React.createElement;
+
+  function Link({ url, children }) {
+    const href = safeUrl(url);
+    return href ? h("a", { href, target: "_blank", rel: "noreferrer" }, children) : h("span", null, children);
+  }
+
+  function Muted({ children }) {
+    return h("span", { style: STYLE.muted }, children);
+  }
+
+  function post(build) {
+    let built;
+    try {
+      built = build();
+    } catch (error) {
+      return { status: "failed", error: error.message };
+    }
+    return confirmAndPost(deps.relay.snapshot().session, built, deps.confirm);
+  }
+
+  function statusText(result) {
+    if (!result) return null;
+    return h(Muted, null, result.error ? `${result.status}: ${result.error}` : result.status);
+  }
+
+  /** A one-line box that posts `build(text)` after a confirm. */
+  function PostBox({ label, placeholder, build }) {
+    const [text, setText] = React.useState("");
+    const [result, setResult] = React.useState(null);
+    return h(
+      "form",
+      {
+        "aria-label": label,
+        style: STYLE.form,
+        onSubmit(event) {
+          event.preventDefault();
+          const outcome = post(() => build(text));
+          setResult(outcome);
+          if (outcome.status === "sent") setText("");
+        },
+      },
+      h("input", {
+        "aria-label": label,
+        placeholder,
+        value: text,
+        maxLength: MAX_POST_CHARS,
+        style: { flex: "1 1 160px", minWidth: 0 },
+        onChange: (event) => {
+          setText(event.target.value);
+          setResult(null);
+        },
+      }),
+      h("button", { type: "submit" }, label),
+      statusText(result),
+    );
+  }
+
+  function Header({ board, now, tabs, active, onSelect }) {
+    const { snapshot, error, readError, relay, eventAt } = board;
+    const generated = Number.isFinite(snapshot?.generated_at) ? snapshot.generated_at : eventAt;
+    const stale = snapshot ? staleSince({ generated_at: generated }, now) : null;
+    const hasShipping = isObject(snapshot?.shipping);
+    const errors = list(snapshot?.errors).filter((e) => !(hasShipping && isShippingError(e)));
+    const stats = snapshot ? statCards(snapshot, now) : [];
+    return h(
+      React.Fragment,
+      null,
+      h(
+        "header",
+        { className: "nb-top" },
+        h(
+          "div",
+          { className: "nb-brand" },
+          h("b", null, "SEVENTH HEAVEN"),
+          h("span", null, `mission control · ${etClock(now)} ET`),
+          h("span", null, snapshot ? `updated ${ageSince(generated, now)} ago (${clockTime(generated)})` : relay === "ready" ? "no board yet" : `relay ${relay}`),
+          h(Tabs, { tabs, active, onSelect }),
+        ),
+        stats.map((stat) =>
+          h(
+            "div",
+            { key: stat.key, className: "nb-kpi", "aria-label": stat.label },
+            h("div", { className: "l" }, stat.label),
+            h(
+              "div",
+              { className: `v${stat.tone ? ` nb-t-${stat.tone}` : ""}` },
+              stat.key === "ci" ? h("span", { className: `nb-dot ${stat.tone}` }) : null,
+              stat.value,
+              stat.of ? h("small", null, ` / ${stat.of}`) : null,
+            ),
+            h("div", { className: "s" }, stat.sub),
+          ),
+        ),
+      ),
+      stale ? h("div", { role: "status", className: "nb-banner" }, `board stale since ${clockTime(stale)}`) : null,
+      error ? h("div", { role: "alert", className: "nb-note" }, snapshot ? `${error}; showing the last good board.` : error) : null,
+      readError ? h("div", { className: "nb-note" }, readError) : null,
+      errors.length
+        ? h("div", { className: "nb-note" }, `Missing parts: ${errors.map((e) => `${words(e.source)} (${words(e.error)})`).join("; ")}`)
+        : null,
+    );
+  }
+
+  function Tabs({ tabs, active, onSelect }) {
+    return h(
+      "nav",
+      { "aria-label": "Board tabs", className: "nb-tabs" },
+      tabs.map((tab) =>
+        h("button", { key: tab.key, type: "button", className: "nb-tab", "aria-pressed": tab.key === active, onClick: () => onSelect(tab.key) }, tab.title),
+      ),
+    );
+  }
+
+  function PanelTabs({ label, tabs, active, onSelect }) {
+    return h(
+      "div",
+      { className: "nb-tabs", role: "group", "aria-label": label },
+      tabs.map((tab) =>
+        h("button", { key: tab.key, type: "button", className: "nb-tab", "aria-pressed": tab.key === active, onClick: () => onSelect(tab.key) }, tab.title),
+      ),
+    );
+  }
+
+  function askedText(item, now) {
+    const asked = askedLabel(item, now);
+    return joinDots([asked && !asked.startsWith("asked") ? `asked ${asked}` : asked, words(item.from)]);
+  }
+
+  function OptionRow({ item, option, picked, dispatch }) {
+    const [first, ...rest] = option.text.split("\n");
+    return h(
+      "button",
+      {
+        type: "button",
+        className: `nb-o${option.recommended ? " rec" : ""}${picked ? " sel" : ""}`,
+        "aria-pressed": picked,
+        title: `(${option.key}) ${option.text}`,
+        onClick: () => dispatch({ type: "pick", id: words(item.id), answer: option.key }),
+      },
+      h("span", { className: "k" }, option.key.toUpperCase()),
+      h(
+        "span",
+        { className: "x" },
+        first,
+        option.recommended ? h("span", { className: "nb-recb" }, "★ recommended") : null,
+        rest.length ? h("small", null, rest.join("\n")) : null,
+      ),
+    );
+  }
+
+  function DecisionCard({ item, now, focused, pick, dispatch }) {
+    const options = decisionOptions(item);
+    const shown = item.cut === true ? list(item.options) : options;
+    const replies = decisionReplies(item);
+    const full = words(item.question);
+    const answerable = isObject(item.reply);
+    const typed = pick != null && !options.some((o) => o.key === pick) && !replies.some((r) => r.code === pick);
+    return h(
+      "article",
+      { className: `nb-d${focused ? " foc" : ""}`, "aria-label": item.num ? `Decision ${words(item.num)}` : words(item.summary) || words(item.question) },
+      h(
+        "div",
+        { className: "nb-dh" },
+        item.num ? h("span", { className: "nb-num" }, words(item.num)) : null,
+        h("span", { className: `nb-tag ${words(item.kind)}` }, words(item.kind) || "item"),
+        h("span", { className: "nb-age" }, askedText(item, now)),
+      ),
+      h("div", { className: "nb-q" }, words(item.summary) || full),
+      item.kind === "decision" && (full || shown.length)
+        ? h(
+            "details",
+            null,
+            h("summary", null, "full question"),
+            full ? h("div", { className: "nb-full" }, full) : null,
+            shown.length
+              ? h("ul", { style: { margin: 0, paddingLeft: "1.2em" } },
+                  shown.map((o) => h("li", { key: words(o.key), className: "nb-full" }, `(${words(o.key)}) ${words(o.text)}${o.recommended === true ? " (recommended)" : ""}`)))
+              : null,
+          )
+        : null,
+      item.cut === true
+        ? h("div", { className: "nb-note" }, "Cut to fit the board, so no letter buttons: the full text is in Tifa's chat. Answer there, or write the answer out below.")
+        : answerable && item.kind === "decision" && !options.length
+          ? h("div", { className: "nb-note" }, "No options to pick here: answer in Tifa's chat, or write the answer out below.")
+          : null,
+      answerable
+        ? h(
+            "div",
+            { className: "nb-opts" },
+            options.map((option) => h(OptionRow, { key: option.key, item, option, picked: pick === option.key, dispatch })),
+            replies.length
+              ? h("div", { className: "nb-codes" },
+                  replies.map((r) =>
+                    h("button", {
+                      key: r.code, type: "button", className: `nb-o${pick === r.code ? " sel" : ""}`, style: { width: "auto" },
+                      "aria-pressed": pick === r.code, title: r.hint || undefined,
+                      onClick: () => dispatch({ type: "pick", id: words(item.id), answer: r.code }),
+                    }, r.code)))
+              : null,
+            h(
+              "label",
+              { className: "nb-other" },
+              h("span", { className: "nb-note" }, "Other…"),
+              h("input", {
+                "aria-label": `Your answer to ${item.num ? words(item.num) : words(item.id)}`,
+                placeholder: "type an answer",
+                value: typed ? pick : "",
+                maxLength: MAX_POST_CHARS,
+                onChange: (event) => dispatch({ type: "pick", id: words(item.id), answer: event.target.value, typed: true }),
+              }),
+            ),
+          )
+        : null,
+    );
+  }
+
+  function AnsweredCard({ entry, now }) {
+    return h(
+      "article",
+      { className: "nb-d done" },
+      h("div", { className: "nb-dh" }, entry.num ? h("span", { className: "nb-num" }, entry.num) : null, h("span", { className: "nb-age" }, `sent ${ageSince(entry.at, now)} ago`)),
+      h("div", { className: "nb-q" }, entry.summary),
+      h("div", { className: "nb-note" }, `sent "${entry.content}"`),
+    );
+  }
+
+  const TYPING = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+
+  function Decisions({ items, rooms, now }) {
+    const [state, dispatch] = React.useReducer(decisionsReducer, DECISIONS_START);
+    const [view, setView] = React.useState("open");
+    const [result, setResult] = React.useState(null);
+    const sentIds = new Set(state.answered.map((e) => e.id));
+    const open = items.filter((item) => !sentIds.has(words(item.id)));
+    const picked = open.filter((item) => state.picks[words(item.id)] != null).length;
+    const send = () => {
+      const outcome = sendAnswers(deps.relay.snapshot().session, open, rooms, state.picks, deps.confirm);
+      if (outcome.sent.length) dispatch({ type: "sent", entries: outcome.sent, at: deps.clock() });
+      setResult(outcome);
+    };
+    const onKeyDown = (event) => {
+      if (view !== "open" || TYPING.has(event.target?.tagName) || event.metaKey || event.ctrlKey || event.altKey) return;
+      const key = String(event.key || "");
+      const focused = open[Math.min(state.focus, open.length - 1)];
+      let handled = true;
+      if (key === "j" || key === "J") dispatch({ type: "move", delta: 1, count: open.length });
+      else if (key === "k" || key === "K") dispatch({ type: "move", delta: -1, count: open.length });
+      else if (key === "r" || key === "R") dispatch({ type: "recommended", items: open });
+      else if (key === "Enter") send();
+      else if (/^[a-h]$/i.test(key) && focused && decisionOptions(focused).some((o) => o.key === key.toLowerCase()) && isObject(focused.reply)) {
+        dispatch({ type: "pick", id: words(focused.id), answer: key.toLowerCase() });
+      } else handled = false;
+      if (handled) event.preventDefault?.();
+    };
+    const tabs = [
+      { key: "open", title: `Open ${open.length}` },
+      { key: "answered", title: `Answered ${state.answered.length}` },
+    ];
+    return h(
+      "section",
+      { className: "nb-panel nb-dec-panel", "aria-label": "Decisions" },
+      h("div", { className: "nb-ph" }, h("h3", null, "Decisions"), h(PanelTabs, { label: "Decision view", tabs, active: view, onSelect: setView })),
+      h(
+        "div",
+        { className: "nb-dec", tabIndex: 0, onKeyDown, "aria-label": "Decision list" },
+        view === "open"
+          ? open.length
+            ? open.map((item, i) =>
+                h(DecisionCard, { key: words(item.id) || i, item, now, focused: i === state.focus, pick: state.picks[words(item.id)], dispatch }))
+            : h("div", { className: "nb-empty" }, "Nothing needs you.")
+          : state.answered.length
+            ? state.answered.map((entry, i) => h(AnsweredCard, { key: `${entry.id}-${i}`, entry, now }))
+            : h("div", { className: "nb-empty" }, "Nothing answered from this board yet. Applied decisions stay in Tifa's chat."),
+      ),
+      h(
+        "div",
+        { className: "nb-foot" },
+        h(
+          "span",
+          { className: "nb-keys" },
+          "Keys: ", h("span", { className: "nb-mono" }, "J/K"), " move · ", h("span", { className: "nb-mono" }, "A–D"), " pick · ",
+          h("span", { className: "nb-mono" }, "Enter"), " send · ", h("span", { className: "nb-mono" }, "R"), " take all recs",
+        ),
+        result ? h("span", { className: "nb-note", role: "status" }, result.error ? `${result.status}: ${result.error}` : result.status) : null,
+        h("button", { type: "button", className: "nb-btn", disabled: picked === 0, onClick: send }, `Send ${picked} answer${picked === 1 ? "" : "s"}`),
+      ),
+    );
+  }
+
+  function AgentTile({ agent, rooms, now }) {
+    const tone = agentTone(agent);
+    const line = agentLine(agent, now);
+    const canNudge = !!agent.room && HEX64.test(words(agent.pubkey));
+    return h(
+      "div",
+      { className: `nb-ag ${tone}`, "aria-label": words(agent.name) },
+      h("div", { className: "n" }, h("span", { className: `nb-dot ${tone}` }), words(agent.name)),
+      h("div", { className: "w", title: line }, line),
+      canNudge
+        ? h("details", null, h("summary", null, "nudge"),
+            h(PostBox, { label: `Nudge ${words(agent.name)}`, placeholder: "short note", build: (text) => agentNudge(agent, rooms, text) }))
+        : null,
+    );
+  }
+
+  function Agents({ board, rooms, now }) {
+    const [view, setView] = React.useState("active");
+    const agents = allAgents(board);
+    const problems = agents.filter((a) => ["bad", "warn"].includes(agentTone(a)));
+    const active = agents.filter((a) => agentTone(a) !== "idle");
+    const shown = view === "all" ? agents : view === "problems" ? problems : active;
+    const tabs = [
+      { key: "active", title: `Active ${active.length}` },
+      { key: "all", title: `All ${agents.length}` },
+      { key: "problems", title: `Problems ${problems.length}` },
+    ];
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": "Agents" },
+      h("div", { className: "nb-ph" }, h("h3", null, "Agents"), h(PanelTabs, { label: "Agent view", tabs, active: view, onSelect: setView })),
+      shown.length
+        ? h("div", { className: "nb-agents" }, shown.map((agent, i) => h(AgentTile, { key: words(agent.agent) || words(agent.name) || i, agent, rooms, now })))
+        : h("div", { className: "nb-empty" }, view === "problems" ? "No problems." : "No agent is working."),
+    );
+  }
+
+  function PrRow({ pr, now }) {
+    return h(
+      "li",
+      { className: pr.stuck ? "bad" : undefined },
+      h(Link, { url: pr.url }, `#${words(pr.number)}`), " ",
+      joinDots([words(pr.ticket), words(pr.title)]), " ",
+      h("span", { className: "nb-note" }, [`review ${words(pr.review) || "?"}`, `checks ${words(pr.checks) || "?"}`, words(pr.merge), ageSince(pr.since, now)].filter(Boolean).join(" · ")),
+      pr.stuck && pr.why ? ` stuck: ${words(pr.why)}` : null,
+    );
+  }
+
+  function Lane({ lane, now }) {
+    const lead = isObject(lane.lead) ? lane.lead : {};
+    const counts = isObject(lane.counts) ? lane.counts : {};
+    const panes = list(lane.panes);
+    const stuckPanes = stuckFirst(panes).filter((p) => p.stuck);
+    const prs = stuckFirst(lane.prs);
+    const leadUp = lead.state === "up";
+    return h(
+      "div",
+      { className: "nb-lane", "aria-label": words(lane.name) || words(lane.lane) },
+      h(
+        "div",
+        { className: "t" },
+        h("b", null, h("span", { className: `nb-dot ${leadUp ? "grn" : "red"}` }), words(lane.name) || words(lane.lane)),
+        h("span", { className: "c" }, `${counts.working ?? "?"}/${counts.panes ?? "?"} panes working · ${counts.prs ?? "?"} open PRs · ready ${counts.ready_free ?? "?"} free / ${counts.ready_blocked ?? "?"} blocked`),
+      ),
+      h(
+        "div",
+        { className: "nb-note" },
+        h("span", { className: leadUp ? undefined : "nb-t-red" }, `lead ${words(lead.state) || "unknown"}`),
+        lead.tick_at ? ` · last tick ${ageSince(lead.tick_at, now)} ago` : null,
+      ),
+      lane.error ? h("div", { className: "nb-note nb-t-red" }, `lane-status: ${words(lane.error)}`) : null,
+      panes.length
+        ? h(
+            "div",
+            { className: "nb-slots" },
+            panes.map((pane, i) => {
+              const slot = laneSlot(pane, now);
+              return h("div", { key: `${slot.id}-${i}`, className: `nb-pn ${slot.tone}`, title: slot.title, "aria-label": slot.title },
+                h("span", null, slot.id), h("span", null, slot.label));
+            }),
+          )
+        : null,
+      stuckPanes.length
+        ? h("ul", { className: "nb-rows" }, stuckPanes.map((pane, i) => h("li", { key: i, className: "bad" }, laneSlot(pane, now).title)))
+        : null,
+      prs.length
+        ? h("details", null, h("summary", { className: "nb-note" }, `Open PRs (${prs.length})`),
+            h("ul", { className: "nb-rows" }, prs.map((pr, i) => h(PrRow, { key: `${words(pr.number)}-${i}`, pr, now }))))
+        : null,
+      h(PostBox, { label: `Nudge ${words(lane.lane)}`, placeholder: "short note for the lane lead", build: (text) => laneNudge(lane, text) }),
+    );
+  }
+
+  function Lanes({ lanes, now }) {
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": "Build lanes" },
+      h("div", { className: "nb-ph" }, h("h3", null, "Build lanes"), h("span", { className: "c" }, "green = building · amber = card held, not started · red = stuck")),
+      h("div", { className: "nb-lanes" }, lanes.length ? lanes.map((lane, i) => h(Lane, { key: words(lane.lane) || i, lane, now })) : h("div", { className: "nb-empty" }, "No lanes on the board.")),
+    );
+  }
+
+  function Feed({ snapshot }) {
+    const events = feedEvents(snapshot);
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": "Live feed" },
+      h("div", { className: "nb-ph" }, h("h3", null, "Live feed"), h("span", { className: "c" }, "merges · releases · pages")),
+      h(
+        "div",
+        { className: "nb-feed" },
+        events.length
+          ? events.map((event, i) =>
+              h("div", { key: i, className: "nb-ev" },
+                h("span", { className: "tm" }, etClock(event.at)),
+                h("span", { className: "tx" }, h("span", { className: `nb-dot ${event.tone}` }), event.url ? h(Link, { url: event.url }, event.text) : event.text)))
+          : h("div", { className: "nb-empty" }, "Nothing yet today."),
+      ),
+    );
+  }
+
+  function NowTab({ snapshot, now }) {
+    const board = snapshot.now;
+    const rooms = isObject(snapshot.rooms) ? snapshot.rooms : {};
+    return h(
+      "div",
+      { className: "nb-grid" },
+      h(Decisions, { items: list(board.needs_you), rooms, now }),
+      h(
+        "div",
+        { className: "nb-right" },
+        h(Agents, { board, rooms, now }),
+        h(Lanes, { lanes: list(board.lanes), now }),
+        h(Feed, { snapshot }),
+      ),
+    );
+  }
+
+  function TicketLink({ ticket, url }) {
+    return ticket ? h(Link, { url: ticketUrl(ticket, url) }, words(ticket)) : null;
+  }
+
+  function Badge({ children }) {
+    return h("span", { style: STYLE.badge }, children);
+  }
+
+  function None() {
+    return h(Muted, null, "none");
+  }
+
+  function More({ count }) {
+    return count ? h(Muted, null, `and ${count} more`) : null;
+  }
+
+  // One PR of a release group: #number, title, ticket on the first line; the group's release words always on the second.
+  function ShipPrRow({ group, pr, release, now }) {
+    const stuck = group === "stuck";
+    const label = prReleaseLabel(group, pr, release, now);
+    return h(
+      "li",
+      { style: { ...STYLE.item, ...(stuck ? STYLE.stuck : null) } },
+      h(
+        "div",
+        { style: STYLE.row },
+        h(Link, { url: pr.url }, `#${words(pr.number)}`),
+        pr.title ? h("span", null, words(pr.title)) : null,
+        h(TicketLink, { ticket: pr.ticket }),
+      ),
+      stuck ? h("div", null, label) : h("div", { style: STYLE.muted }, label),
+    );
+  }
+
+  function ReleaseGroup({ group, release, now }) {
+    const rows = list(release[group.key]);
+    const counts = isObject(release.counts) ? release.counts : {};
+    const more = moreCount(rows, counts[group.key]);
+    const total = rows.length + more;
+    return h(
+      "div",
+      { "aria-label": group.title },
+      h("h3", { style: { ...STYLE.heading, ...(group.key === "stuck" && total ? STYLE.stuck : null) } }, `${group.title} (${total})`),
+      rows.length
+        ? h("ul", { style: STYLE.rows }, rows.map((pr, i) => h(ShipPrRow, { key: `${words(pr.number)}-${i}`, group: group.key, pr, release, now })))
+        : more
+          ? null
+          : h(None),
+      h(More, { count: more }),
+    );
+  }
+
+  function Release({ release, now }) {
+    const labels = releaseLabels(release, now);
+    return h(
+      "section",
+      { className: "ui-card", style: STYLE.card, "aria-label": "Release" },
+      h("h2", { style: STYLE.bigHeading }, "Release"),
+      h("div", { style: STYLE.row }, h("strong", null, labels.last), labels.next ? h("span", null, labels.next) : null),
+      RELEASE_GROUPS.map((group) => h(ReleaseGroup, { key: group.key, group, release, now })),
+    );
+  }
+
+  function PartsList({ parts }) {
+    const items = list(parts?.items);
+    if (!items.length && !parts?.more) return null;
+    return h(
+      "details",
+      null,
+      h("summary", null, "parts"),
+      h(
+        "ul",
+        { style: STYLE.rows },
+        items.map((item, i) =>
+          h(
+            "li",
+            { key: `${words(item.ticket)}-${i}`, style: STYLE.row },
+            h(TicketLink, { ticket: item.ticket, url: item.url }),
+            h("span", null, words(item.title)),
+            h(Muted, null, joinDots([item.done === true ? "shipped" : "not shipped", Number.isFinite(item.pr) ? `#${item.pr}` : "", partLiveLabel(item)])),
+          ),
+        ),
+      ),
+      h(More, { count: Number.isFinite(parts?.more) ? parts.more : 0 }),
+    );
+  }
+
+  // One customer ticket: who and what on the first line; status words on the second, as inline text (not flex
+  // items) joined by SEP, so a wrap never strands a dot at a line's start or end.
+  function CustomerRow({ item, now }) {
+    const opened = ageSince(item.opened_at, now);
+    const status = [
+      h(Muted, null, partsText(item.parts)),
+      h(Badge, null, liveLabel(item.live)),
+      h(Badge, null, repliedLabel(item.replied)),
+      stageText(item) ? h("span", null, stageText(item)) : null,
+      opened ? h(Muted, null, `opened ${opened} ago`) : null,
+    ].filter(Boolean);
+    return h(
+      "li",
+      { style: STYLE.item },
+      h(
+        "div",
+        { style: STYLE.row },
+        h(TicketLink, { ticket: item.ticket, url: item.url }),
+        h("strong", null, words(item.customer) || "unknown customer"),
+        h("span", null, words(item.ask)),
+      ),
+      h("div", null, ...status.flatMap((node, i) => (i ? [SEP, node] : [node]))),
+      h(PartsList, { parts: item.parts }),
+    );
+  }
+
+  function Customers({ customers, now }) {
+    return h(
+      "section",
+      { className: "ui-card", style: STYLE.card, "aria-label": "Customers" },
+      h("h2", { style: STYLE.bigHeading }, `Customers (${customers.length})`),
+      customers.length
+        ? h("ul", { style: { ...STYLE.rows, display: "grid", gap: "var(--space-2)" } }, customers.map((item, i) => h(CustomerRow, { key: `${words(item.ticket)}-${i}`, item, now })))
+        : h(None),
+    );
+  }
+
+  function ShippingTab({ snapshot, now }) {
+    const shipping = isObject(snapshot.shipping) ? snapshot.shipping : {};
+    const notes = shippingErrors(snapshot.errors);
+    return h(
+      React.Fragment,
+      null,
+      notes.length ? h("div", { style: STYLE.muted }, notes.join("; ")) : null,
+      h(Release, { release: isObject(shipping.release) ? shipping.release : {}, now }),
+      h(Customers, { customers: list(shipping.customers), now }),
+    );
+  }
+
+  function useNow() {
+    const [now, setNow] = React.useState(() => deps.clock());
+    React.useEffect(() => {
+      const id = setInterval(() => setNow(deps.clock()), TICK_MS);
+      return () => clearInterval(id);
+    }, []);
+    return now;
+  }
+
+  return function NowPage() {
+    const board = React.useSyncExternalStore(deps.store.subscribe, deps.store.snapshot, deps.store.snapshot);
+    const [tab, setTab] = React.useState("now");
+    const now = useNow();
+    const tabs = tabsFor(board.snapshot);
+    const active = tabs.some((t) => t.key === tab) ? tab : "now";
+    return h(
+      "div",
+      { className: "nb-mc" },
+      h("style", null, MC_CSS),
+      h(Header, { board, now, tabs, active, onSelect: setTab }),
+      !board.snapshot
+        ? h(Muted, null, "Waiting for the first board from the publisher.")
+        : active === "now"
+          ? h(NowTab, { snapshot: board.snapshot, now })
+          : active === "shipping"
+            ? h("div", { className: "nb-ship" }, h(ShippingTab, { snapshot: board.snapshot, now }))
+            : h(Muted, null, "This tab comes in a later phase."),
+    );
+  };
+}
+
+/** The page component, built from injected services; exported for tests. */
+export function createNowPage(React, deps) {
+  return createComponents(React, {
+    clock: () => Math.floor(Date.now() / 1000),
+    confirm: (question) => globalThis.confirm?.(question) === true,
+    ...deps,
+  });
+}
+
+export function apply(ctx) {
+  const store = createBoardStore();
+  ctx.effect(() => followBoard(ctx.relay, store));
+  ctx.pages.register({
+    id: "now",
+    title: "Now",
+    primary: true,
+    component: createNowPage(ctx.react, { store, relay: ctx.relay }),
+  });
+}
