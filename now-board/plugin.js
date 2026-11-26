@@ -2,7 +2,8 @@
 // Renders the "Now" page from the snapshot the VPS publisher writes as the canvas
 // (kind 40100) of the private `now-board` channel. Format: ops/now-board/SNAPSHOT.md.
 // Read-mostly. The only writes are messages the viewer confirms first: a lane nudge,
-// an agent nudge (a mention) or a Needs-you answer. No host commands, keys or storage.
+// an agent nudge (a mention) or a Needs-you answer. No host commands or keys; the one
+// thing stored is the viewer's theme pick, in localStorage on their device.
 
 export const inject = ["react", "pages", "relay"];
 
@@ -24,6 +25,7 @@ const TABS = [
   { key: "now", title: "Now" },
   { key: "shipping", title: "Shipping" },
   { key: "health", title: "Health" },
+  { key: "brief", title: "Brief" },
   { key: "pipeline", title: "Pipeline" },
 ];
 
@@ -379,21 +381,69 @@ export function needsYouAnswer(item, rooms, answer) {
   return { channel, room: reply.room, content, mentions, confirm };
 }
 
+/** How long a post may stay "sending" in Buzz's outbox before the board says the relay did not confirm it. */
+export const DELIVERY_WAIT_MS = 20_000;
+
 /**
- * Ask, then post as the viewer. Returns { status: "sent" | "not sent" | "failed", error? }.
- * `confirm` gets the post's own wording when it has one; a declined confirm posts nothing.
+ * Whether the relay took the post with this event id. Buzz's `messages.send` only queues: it returns the
+ * event id at once, and the session's outbox carries that id's delivery, "sending" until the relay answers,
+ * then "accepted" or "seen" (a seen post leaves the outbox), or "failed" / "unknown" with an error.
+ * Resolves { ok: true } or { ok: false, status: "not sent" | "not confirmed", error }.
  */
-export function confirmAndPost(session, post, confirm) {
-  const question = words(post.confirm) || `Post to ${post.room}: "${post.content}"?`;
-  if (!confirm(question)) return { status: "not sent" };
+export function delivery(session, id, timers = globalThis, waitMs = DELIVERY_WAIT_MS) {
+  const outbox = session?.outbox;
+  if (typeof id !== "string" || !id || typeof outbox?.snapshot !== "function" || typeof outbox?.subscribe !== "function") {
+    return Promise.resolve({ ok: false, status: "not confirmed", error: "this Buzz does not report delivery; look in the room before sending again" });
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let stop = null;
+    let timer = null;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      stop?.();
+      if (timer != null) timers.clearTimeout(timer);
+      resolve(result);
+    };
+    const check = () => {
+      const item = list(outbox.snapshot()).find((entry) => entry.event?.id === id);
+      if (!item || item.delivery === "accepted" || item.delivery === "seen") finish({ ok: true });
+      else if (item.delivery === "failed") finish({ ok: false, status: "not sent", error: words(item.error) || "the relay refused it" });
+      else if (item.delivery === "unknown") finish({ ok: false, status: "not confirmed", error: words(item.error) || "the relay did not answer" });
+    };
+    const unsubscribe = outbox.subscribe(check);
+    if (done) unsubscribe?.();
+    else stop = unsubscribe;
+    check();
+    if (!done) timer = timers.setTimeout(() => finish({ ok: false, status: "not confirmed", error: `no answer from the relay in ${Math.round(waitMs / 1000)}s` }), waitMs);
+  });
+}
+
+/** Queue one post and wait for the relay: { ok: true } or { ok: false, status, error }. A refused send is "failed". */
+async function postAndConfirm(session, post, timers) {
+  let id;
   try {
     if (!session?.messages?.send) throw new Error("Buzz is not connected");
-    session.messages.send(post.channel, post.content, post.mentions);
-    return { status: "sent" };
+    id = await session.messages.send(post.channel, post.content, post.mentions);
   } catch (error) {
     console.warn(`${LOG_PREFIX} post failed`, { room: post.room, error });
-    return { status: "failed", error: error?.message ?? String(error) };
+    return { ok: false, status: "failed", error: error?.message ?? String(error) };
   }
+  const outcome = await delivery(session, id, timers);
+  if (!outcome.ok) console.warn(`${LOG_PREFIX} post ${outcome.status}`, { room: post.room, error: outcome.error });
+  return outcome;
+}
+
+/**
+ * Ask, then post as the viewer and wait for the relay. Resolves { status: "sent" | "not sent" | "not confirmed" |
+ * "failed", error? }: "sent" only once the relay took it. A declined confirm posts nothing.
+ */
+export async function confirmAndPost(session, post, confirm, timers = globalThis) {
+  const question = words(post.confirm) || `Post to ${post.room}: "${post.content}"?`;
+  if (!confirm(question)) return { status: "not sent" };
+  const outcome = await postAndConfirm(session, post, timers);
+  return outcome.ok ? { status: "sent" } : { status: outcome.status, error: outcome.error };
 }
 
 // ---------------------------------------------------------------- mission control helpers
@@ -561,9 +611,11 @@ export function decisionsReducer(state, action) {
 
 /**
  * Send every picked answer: each is built with needsYouAnswer (one bad answer sends none), one confirm
- * lists them all, then each posts in order as the viewer. Returns { status, sent: [{ id, num, content }], error? }.
+ * lists them all, then each posts in order as the viewer and waits for the relay; the first that the relay
+ * does not take stops the rest. Resolves { status, sent: [{ id, num, content }], error? }: `sent` holds only
+ * answers the relay took, so every other answer stays picked for a retry.
  */
-export function sendAnswers(session, items, rooms, picks, confirm) {
+export async function sendAnswers(session, items, rooms, picks, confirm, timers = globalThis) {
   const posts = [];
   for (const item of list(items)) {
     const answer = picks?.[words(item.id)];
@@ -581,16 +633,166 @@ export function sendAnswers(session, items, rooms, picks, confirm) {
   if (!confirm(question)) return { status: "not sent", sent: [] };
   const sent = [];
   for (const { item, post } of posts) {
-    try {
-      if (!session?.messages?.send) throw new Error("Buzz is not connected");
-      session.messages.send(post.channel, post.content, post.mentions);
-      sent.push({ id: words(item.id), num: words(item.num), content: post.content, summary: words(item.summary) || words(item.question) });
-    } catch (error) {
-      console.warn(`${LOG_PREFIX} answer failed`, { room: post.room, error });
-      return { status: "failed", sent, error: `"${post.content}" not sent: ${error?.message ?? String(error)}` };
-    }
+    const outcome = await postAndConfirm(session, post, timers);
+    if (!outcome.ok) return { status: outcome.status, sent, error: `"${post.content}": ${outcome.error}` };
+    sent.push({ id: words(item.id), num: words(item.num), content: post.content, summary: words(item.summary) || words(item.question) });
   }
   return { status: "sent", sent };
+}
+
+// ---------------------------------------------------------------- health and brief helpers
+
+const DAY = 86400;
+// A health row read longer ago than this is greyed and labelled stale.
+export const ROW_STALE_SECONDS = DAY;
+const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+const count = (value) => value.toLocaleString("en-US", { maximumFractionDigits: 1 });
+
+/** True when a row's source was read more than 24 h before `nowSeconds`; a missing time is not stale. */
+export function rowStale(asOf, nowSeconds) {
+  return finite(asOf) != null && finite(nowSeconds) != null && nowSeconds - asOf > ROW_STALE_SECONDS;
+}
+
+/** "resets in 3d 4h" ("5h 12m", "9m" when closer), "reset due" once past, "" when the time is missing. */
+export function resetsIn(at, nowSeconds) {
+  if (finite(at) == null || finite(nowSeconds) == null) return "";
+  const s = Math.floor(at - nowSeconds);
+  if (s <= 0) return "reset due";
+  const d = Math.floor(s / DAY);
+  const h = Math.floor((s % DAY) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `resets in ${d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${Math.max(1, m)}m`}`;
+}
+
+/**
+ * A subscription's use in percent, or null when no real source gave one (source "none", or no numbers).
+ * Uses `pct`, else used/limit when both are numbers; never a guess.
+ */
+export function usagePct(sub) {
+  if (!isObject(sub) || words(sub.source) === "none") return null;
+  if (finite(sub.pct) != null) return sub.pct;
+  return finite(sub.used) != null && finite(sub.limit) > 0 ? (sub.used / sub.limit) * 100 : null;
+}
+
+/** Closest to the limit first; rows with no number last; the publisher's order otherwise. */
+export function subscriptionsClosestFirst(subs) {
+  return list(subs)
+    .map((row, index) => ({ row, index, pct: usagePct(row) }))
+    .sort((a, b) => Number(a.pct == null) - Number(b.pct == null) || (b.pct ?? 0) - (a.pct ?? 0) || a.index - b.index)
+    .map(({ row }) => row);
+}
+
+/** grn under 75 %, amb from 75 %, red from 90 %. */
+export function usageTone(pct) {
+  return pct >= 90 ? "red" : pct >= 75 ? "amb" : "grn";
+}
+
+/** What one Subscriptions row shows. `pct` is null when there is no percent: then no bar; `used` still shows, else a note. */
+export function subscriptionView(sub, nowSeconds) {
+  const pct = usagePct(sub);
+  const none = words(sub?.source) === "none";
+  const own = words(sub?.note).trim();
+  const unit = words(sub?.unit).trim();
+  const amount = none || finite(sub.used) == null
+    ? ""
+    : `${count(sub.used)}${finite(sub.limit) != null ? ` / ${count(sub.limit)}` : ""}${unit ? ` ${unit}` : ""}`;
+  const note = none
+    ? joinDots(["no source yet", own && own !== "no source yet" ? own : ""])
+    : pct == null && !amount ? own || "no usage number" : own;
+  return {
+    name: words(sub?.name) || words(sub?.id) || "?",
+    who: joinDots([words(sub?.account), words(sub?.plan)]),
+    pct: pct == null ? null : Math.round(pct),
+    width: pct == null ? 0 : Math.min(100, Math.max(0, pct)),
+    tone: pct == null ? "" : usageTone(pct),
+    amount,
+    resets: pct == null ? "" : resetsIn(sub?.resets_at, nowSeconds),
+    stale: rowStale(sub?.as_of, nowSeconds),
+    read: ageSince(sub?.as_of, nowSeconds),
+    note,
+  };
+}
+
+const HEALTH_STATES = { working: "run", idle: "idle", blocked: "warn", down: "bad", unknown: "idle" };
+
+/** What one Agents row shows; an unknown state reads "unknown", a missing time "—". */
+export function healthAgentView(agent, nowSeconds) {
+  const state = Object.hasOwn(HEALTH_STATES, words(agent?.state)) ? agent.state : "unknown";
+  const ago = ageSince(agent?.last_active_at, nowSeconds);
+  return {
+    name: words(agent?.name) || words(agent?.id) || "?",
+    model: words(agent?.model) || "unknown",
+    provider: words(agent?.provider),
+    login: words(agent?.login) || "—",
+    state,
+    tone: HEALTH_STATES[state],
+    lastActive: ago ? `${ago} ago` : "—",
+    note: words(agent?.note).trim(),
+  };
+}
+
+/** `health.errors` as plain lines: "cursor: no source yet". */
+export function healthErrors(errors) {
+  return list(errors).map((e) => `${words(e.source) || "?"}: ${words(e.error)}`);
+}
+
+/** The brief as plain strings: { title, date, sourceUrl, sourceText, sections: [{ title, lines }] }. */
+export function briefView(brief) {
+  const source = words(brief?.source).trim();
+  const sourceUrl = safeUrl(source);
+  return {
+    title: words(brief?.title).trim() || "Morning brief",
+    date: words(brief?.date).trim(),
+    sourceUrl,
+    sourceText: sourceUrl ? "" : source,
+    sections: list(brief?.sections).map((section) => ({
+      title: words(section.title).trim(),
+      lines: (Array.isArray(section.lines) ? section.lines : []).map(words).filter((line) => line.trim()),
+    })),
+  };
+}
+
+// ---------------------------------------------------------------- theme
+
+export const THEMES = [
+  { key: "auto", title: "Auto" },
+  { key: "light", title: "Light" },
+  { key: "dark", title: "Dark" },
+];
+// The plugin API has no settings store (`seen` is for one-time experiences), so the choice lives in
+// localStorage on this device. Storage can be denied: then the page uses Auto and forgets the pick.
+export const THEME_KEY = "highwind.now-board.theme";
+
+/** A stored or picked theme: "light" or "dark", anything else "auto". */
+export function themeChoice(value) {
+  return value === "light" || value === "dark" ? value : "auto";
+}
+
+export function loadTheme(storage) {
+  try {
+    return themeChoice(storage?.getItem(THEME_KEY));
+  } catch {
+    return "auto";
+  }
+}
+
+/** Remember a theme; false when storage is missing or refuses. */
+export function saveTheme(storage, choice) {
+  try {
+    if (!storage) return false;
+    storage.setItem(THEME_KEY, themeChoice(choice));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function browserStorage() {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------- board state
@@ -697,16 +899,45 @@ const STYLE = {
   item: { display: "grid", gap: "var(--space-1)", padding: "2px 0" },
 };
 
-export const MUTED = "#a9b9ca";
-export const PANEL = "#111821";
+/**
+ * Every colour of the page, one set per mode. The dark set is the mission-control mockup (Kelc 2026-11-23);
+ * the light set keeps the same roles. Status text (grn/amb/red/blu) is at least 4.5:1 on each surface it sits
+ * on and muted text at least 7:1, in both sets (checked in test.mjs).
+ */
+export const PALETTES = Object.freeze({
+  dark: Object.freeze({
+    bg: "#0b0f14", panel: "#111821", panel2: "#16202b", card: "#0e151d", slot: "#18222e", opt: "#111a24", ctl: "#1b2836", sel: "#14304a",
+    line: "#223041", "line-soft": "#1c2836", hover: "#3b5673", txt: "#d7e2ee", mut: "#a9b9ca", idle: "#5a6b7e",
+    grn: "#3ddc97", amb: "#ffb547", red: "#ff5d6c", blu: "#5cb8ff", vio: "#b18cff",
+    "build-bg": "#11301f", "build-line": "#2b6b4b", "held-bg": "#2a2410", "held-line": "#6a5520", "bad-bg": "#2e1218",
+    "red-line": "#6a2430", "grn-line": "#1f5a43", "amb-line": "#6a4b17",
+    "rec-k": "#173a2c", "sel-bg": "#11261d", "btn-bg": "#1a3d2e", "on-grn": "#062014", glow: "8px",
+  }),
+  light: Object.freeze({
+    bg: "#eef1f5", panel: "#ffffff", panel2: "#f3f5f8", card: "#f8fafc", slot: "#f1f4f8", opt: "#ffffff", ctl: "#f6f8fa", sel: "#dbe9fb",
+    line: "#cfd8e2", "line-soft": "#e2e8ef", hover: "#8fa6bf", txt: "#18222d", mut: "#44515f", idle: "#8494a6",
+    grn: "#0b6b3e", amb: "#8a5300", red: "#b4232f", blu: "#1a5fb4", vio: "#6b3fc4",
+    "build-bg": "#e3f4ea", "build-line": "#7cc4a0", "held-bg": "#fbf0d9", "held-line": "#d9b26a", "bad-bg": "#fbe5e7",
+    "red-line": "#e3a1a8", "grn-line": "#7cc4a0", "amb-line": "#d9b26a",
+    "rec-k": "#dcf1e5", "sel-bg": "#e8f6ee", "btn-bg": "#e3f4ea", "on-grn": "#ffffff", glow: "0px",
+  }),
+});
+
+const cssVars = (mode) => `color-scheme:${mode};${Object.entries(PALETTES[mode]).map(([k, v]) => `--${k}:${v};`).join("")}`;
+
+// Theme: Auto follows the Buzz app (the host sets data-color-mode="light|dark" on <html>), or the system
+// when the host does not say; Light and Dark force a set. Pure CSS, so a host theme change applies at once.
+const THEME_CSS = `.nb-mc{${cssVars("dark")}}
+.nb-mc[data-theme="light"],:root[data-color-mode="light"] .nb-mc[data-theme="auto"]{${cssVars("light")}}
+@media (prefers-color-scheme:light){:root:not([data-color-mode]) .nb-mc[data-theme="auto"]{${cssVars("light")}}}`;
 
 export const MC_CSS = `
-.nb-mc{--bg:#0b0f14;--panel:${PANEL};--panel2:#16202b;--line:#223041;--txt:#d7e2ee;--mut:${MUTED};--grn:#3ddc97;--amb:#ffb547;--red:#ff5d6c;--blu:#5cb8ff;--vio:#b18cff;
---text-muted:var(--mut);--danger:var(--red);--surface-control:var(--panel2);--border:var(--line);--radius-card:8px;--space-1:4px;--space-2:8px;--space-3:12px;--space-4:14px;
+${THEME_CSS}
+.nb-mc{--text-muted:var(--mut);--danger:var(--red);--surface-control:var(--panel2);--border:var(--line);--radius-card:8px;--space-1:4px;--space-2:8px;--space-3:12px;--space-4:14px;
 background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;height:100%;overflow:auto;box-sizing:border-box;padding:14px;display:flex;flex-direction:column;gap:12px}
 .nb-mc *{box-sizing:border-box}
 .nb-mc a{color:var(--blu)}
-.nb-mc button,.nb-mc input{font:inherit;font-size:13px;color:var(--txt);background:#1b2836;border:1px solid var(--line);border-radius:7px;padding:4px 9px}
+.nb-mc button,.nb-mc input{font:inherit;font-size:13px;color:var(--txt);background:var(--ctl);border:1px solid var(--line);border-radius:7px;padding:4px 9px}
 .nb-mc button{cursor:pointer}
 .nb-mc .ui-card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .nb-mono{font-family:"JetBrains Mono",ui-monospace,monospace}
@@ -721,10 +952,10 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-kpi .s{font-size:12px;color:var(--mut)}
 .nb-t-amb{color:var(--amb)}.nb-t-red{color:var(--red)}.nb-t-grn{color:var(--grn)}
 .nb-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;flex:none}
-.nb-dot.grn,.nb-dot.run,.nb-dot.build{background:var(--grn);box-shadow:0 0 8px var(--grn)}
-.nb-dot.amb,.nb-dot.warn,.nb-dot.held{background:var(--amb);box-shadow:0 0 8px var(--amb)}
-.nb-dot.red,.nb-dot.bad{background:var(--red);box-shadow:0 0 8px var(--red)}
-.nb-dot.idle,.nb-dot.free{background:#5a6b7e}
+.nb-dot.grn,.nb-dot.run,.nb-dot.build{background:var(--grn);box-shadow:0 0 var(--glow) var(--grn)}
+.nb-dot.amb,.nb-dot.warn,.nb-dot.held{background:var(--amb);box-shadow:0 0 var(--glow) var(--amb)}
+.nb-dot.red,.nb-dot.bad{background:var(--red);box-shadow:0 0 var(--glow) var(--red)}
+.nb-dot.idle,.nb-dot.free{background:var(--idle)}
 .nb-note{color:var(--mut);font-size:12px}
 .nb-banner{padding:6px 12px;border-radius:8px;background:var(--panel2);color:var(--amb);font-size:13px}
 .nb-grid{display:grid;grid-template-columns:minmax(330px,1.15fr) minmax(300px,1fr);gap:12px;align-items:start;flex:1 0 auto}
@@ -735,28 +966,28 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-ph .c{color:var(--mut);font-size:12px}
 .nb-tabs{display:flex;gap:4px;flex-wrap:wrap}
 .nb-mc .nb-tab{padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--mut);font-size:12px}
-.nb-mc .nb-tab[aria-pressed="true"]{color:var(--txt);border-color:var(--blu);background:#14304a;font-weight:600}
+.nb-mc .nb-tab[aria-pressed="true"]{color:var(--txt);border-color:var(--blu);background:var(--sel);font-weight:600}
 .nb-dec-panel{display:flex;flex-direction:column;min-height:0;max-height:max(420px,calc(100vh - 150px));position:sticky;top:0}
 .nb-dec{flex:1 1 auto;min-height:0;overflow-y:auto;padding:8px;outline:none}
-.nb-d{border:1px solid var(--line);border-radius:9px;padding:10px 11px;margin-bottom:8px;background:#0e151d}
+.nb-d{border:1px solid var(--line);border-radius:9px;padding:10px 11px;margin-bottom:8px;background:var(--card)}
 .nb-d.foc{border-color:var(--blu)}
 .nb-d.done{opacity:.75}
 .nb-dh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px}
 .nb-num{font-weight:700;color:var(--blu)}
 .nb-tag{font-size:12px;padding:0 7px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
-.nb-tag.page,.nb-tag.login{color:var(--red);border-color:#5a2730}
+.nb-tag.page,.nb-tag.login{color:var(--red);border-color:var(--red-line)}
 .nb-age{margin-left:auto;color:var(--mut);font-size:12px}
 .nb-q{font-weight:600;margin:2px 0 6px;overflow-wrap:anywhere}
 .nb-d details{color:var(--mut);font-size:12.5px;margin-bottom:8px}
 .nb-d details summary{color:var(--blu);cursor:pointer}
 .nb-full{white-space:pre-wrap;overflow-wrap:anywhere}
 .nb-opts{display:grid;gap:6px}
-.nb-mc .nb-o{display:flex;gap:9px;align-items:flex-start;text-align:left;width:100%;border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:#111a24}
-.nb-mc .nb-o:hover{border-color:#3b5673}
-.nb-o .k{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-weight:700;background:#1b2836;color:var(--mut)}
-.nb-o.rec .k{background:#173a2c;color:var(--grn)}
-.nb-mc .nb-o.sel{border-color:var(--grn);background:#11261d}
-.nb-o.sel .k{background:var(--grn);color:#062014}
+.nb-mc .nb-o{display:flex;gap:9px;align-items:flex-start;text-align:left;width:100%;border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--opt)}
+.nb-mc .nb-o:hover{border-color:var(--hover)}
+.nb-o .k{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-weight:700;background:var(--ctl);color:var(--mut)}
+.nb-o.rec .k{background:var(--rec-k);color:var(--grn)}
+.nb-mc .nb-o.sel{border-color:var(--grn);background:var(--sel-bg)}
+.nb-o.sel .k{background:var(--grn);color:var(--on-grn)}
 .nb-o .x{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
 .nb-o small{display:block;color:var(--mut);font-size:12px}
 .nb-recb{font-size:12px;color:var(--grn);margin-left:6px;white-space:nowrap}
@@ -766,34 +997,51 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-foot{flex:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel2)}
 .nb-keys{color:var(--mut);font-size:12.5px}
 .nb-keys .nb-mono{color:var(--txt)}
-.nb-mc .nb-btn{background:#1a3d2e;border:1px solid var(--grn);color:var(--grn);padding:5px 12px;font-weight:600}
+.nb-mc .nb-btn{background:var(--btn-bg);border:1px solid var(--grn);color:var(--grn);padding:5px 12px;font-weight:600}
 .nb-mc .nb-btn:disabled{opacity:.6;cursor:default}
 .nb-right{display:grid;gap:12px;align-content:start;min-width:0}
 .nb-agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:7px;padding:9px}
-.nb-ag{border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:#0e151d;min-width:0}
+.nb-ag{border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--card);min-width:0}
 .nb-ag .n{font-weight:600;overflow-wrap:anywhere}
 .nb-ag .w{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
-.nb-ag.run{border-color:#1f5a43}.nb-ag.warn{border-color:#6a4b17}.nb-ag.bad{border-color:#6a2430}
+.nb-ag.run{border-color:var(--grn-line)}.nb-ag.warn{border-color:var(--amb-line)}.nb-ag.bad{border-color:var(--red-line)}
 .nb-ag details summary{color:var(--mut);font-size:12px;cursor:pointer}
 .nb-lanes{padding:9px;display:grid;gap:8px}
-.nb-lane{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#0e151d;display:grid;gap:6px}
+.nb-lane{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--card);display:grid;gap:6px}
 .nb-lane .t{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .nb-lane .t .c{color:var(--mut);font-size:12px}
 .nb-slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(70px,1fr));gap:4px}
-.nb-pn{min-height:38px;border-radius:5px;background:#18222e;border:1px solid var(--line);font-size:12px;line-height:1.25;padding:3px 4px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;color:var(--mut);overflow-wrap:anywhere}
-.nb-pn.build{background:#11301f;border-color:#2b6b4b;color:var(--grn)}
-.nb-pn.held{background:#2a2410;border-color:#6a5520;color:var(--amb)}
-.nb-pn.bad{background:#2e1218;border-color:#6a2430;color:var(--red)}
+.nb-pn{min-height:38px;border-radius:5px;background:var(--slot);border:1px solid var(--line);font-size:12px;line-height:1.25;padding:3px 4px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;color:var(--mut);overflow-wrap:anywhere}
+.nb-pn.build{background:var(--build-bg);border-color:var(--build-line);color:var(--grn)}
+.nb-pn.held{background:var(--held-bg);border-color:var(--held-line);color:var(--amb)}
+.nb-pn.bad{background:var(--bad-bg);border-color:var(--red-line);color:var(--red)}
 .nb-rows{margin:0;padding-left:1em;display:grid;gap:2px;font-size:12.5px}
 .nb-rows .bad{color:var(--red);font-weight:600}
 .nb-feed{padding:6px 10px;max-height:240px;overflow-y:auto}
-.nb-ev{display:flex;gap:8px;padding:5px 0;border-bottom:1px dashed #1c2836;font-size:12.5px}
+.nb-ev{display:flex;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);font-size:12.5px}
 .nb-ev .tm{color:var(--mut);width:64px;flex:none}
 .nb-ev .tx{overflow-wrap:anywhere;min-width:0}
 .nb-post{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .nb-post input{flex:1 1 140px;min-width:0}
 .nb-empty{color:var(--mut);font-size:12.5px;padding:8px}
 .nb-ship{display:grid;gap:12px}
+.nb-health{display:grid;gap:12px}
+.nb-scroll{overflow-x:auto}
+.nb-tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.nb-tbl th{text-align:left;color:var(--mut);font-weight:600;font-size:12px;padding:6px 10px;border-bottom:1px solid var(--line)}
+.nb-tbl td{padding:6px 10px;border-bottom:1px solid var(--line-soft);vertical-align:top;overflow-wrap:anywhere}
+.nb-tbl tr:last-child td{border-bottom:none}
+.nb-subs{list-style:none;margin:0;padding:9px;display:grid;gap:8px}
+.nb-sub{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--card);display:grid;gap:5px;min-width:0}
+.nb-sub .t{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.nb-sub.stale{color:var(--mut)}
+.nb-sub.stale .nb-fill{background:var(--idle)}
+.nb-bar{height:8px;border-radius:999px;background:var(--slot);border:1px solid var(--line);overflow:hidden}
+.nb-fill{height:100%;background:var(--grn)}
+.nb-fill.amb{background:var(--amb)}.nb-fill.red{background:var(--red)}
+.nb-brief{padding:9px 12px;display:grid;gap:10px}
+.nb-brief h4{margin:0 0 4px;font-size:13px}
+.nb-theme{margin-top:2px}
 `;
 
 function createComponents(React, deps) {
@@ -808,7 +1056,7 @@ function createComponents(React, deps) {
     return h("span", { style: STYLE.muted }, children);
   }
 
-  function post(build) {
+  async function post(build) {
     let built;
     try {
       built = build();
@@ -827,14 +1075,19 @@ function createComponents(React, deps) {
   function PostBox({ label, placeholder, build }) {
     const [text, setText] = React.useState("");
     const [result, setResult] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
     return h(
       "form",
       {
         "aria-label": label,
         style: STYLE.form,
-        onSubmit(event) {
+        async onSubmit(event) {
           event.preventDefault();
-          const outcome = post(() => build(text));
+          if (busy) return;
+          setBusy(true);
+          setResult({ status: "sending…" });
+          const outcome = await post(() => build(text));
+          setBusy(false);
           setResult(outcome);
           if (outcome.status === "sent") setText("");
         },
@@ -850,12 +1103,12 @@ function createComponents(React, deps) {
           setResult(null);
         },
       }),
-      h("button", { type: "submit" }, label),
+      h("button", { type: "submit", disabled: busy }, label),
       statusText(result),
     );
   }
 
-  function Header({ board, now, tabs, active, onSelect }) {
+  function Header({ board, now, tabs, active, onSelect, theme, onTheme }) {
     const { snapshot, error, readError, relay, eventAt } = board;
     const generated = Number.isFinite(snapshot?.generated_at) ? snapshot.generated_at : eventAt;
     const stale = snapshot ? staleSince({ generated_at: generated }, now) : null;
@@ -875,6 +1128,7 @@ function createComponents(React, deps) {
           h("span", null, `mission control · ${etClock(now)} ET`),
           h("span", null, snapshot ? `updated ${ageSince(generated, now)} ago (${clockTime(generated)})` : relay === "ready" ? "no board yet" : `relay ${relay}`),
           h(Tabs, { tabs, active, onSelect }),
+          h("div", { className: "nb-theme" }, h(PanelTabs, { label: "Theme", tabs: THEMES, active: theme, onSelect: onTheme })),
         ),
         stats.map((stat) =>
           h(
@@ -1030,12 +1284,18 @@ function createComponents(React, deps) {
     const [state, dispatch] = React.useReducer(decisionsReducer, DECISIONS_START);
     const [view, setView] = React.useState("open");
     const [result, setResult] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
     const sentIds = new Set(state.answered.map((e) => e.id));
     const open = items.filter((item) => !sentIds.has(words(item.id)));
     const picked = open.filter((item) => state.picks[words(item.id)] != null).length;
-    const send = () => {
-      const outcome = sendAnswers(deps.relay.snapshot().session, open, rooms, state.picks, deps.confirm);
+    // Only answers the relay took move to Answered; one it did not take stays picked, so Send retries it.
+    const send = async () => {
+      if (busy) return;
+      setBusy(true);
+      setResult({ status: "sending…" });
+      const outcome = await sendAnswers(deps.relay.snapshot().session, open, rooms, state.picks, deps.confirm);
       if (outcome.sent.length) dispatch({ type: "sent", entries: outcome.sent, at: deps.clock() });
+      setBusy(false);
       setResult(outcome);
     };
     const onKeyDown = (event) => {
@@ -1082,7 +1342,7 @@ function createComponents(React, deps) {
           h("span", { className: "nb-mono" }, "Enter"), " send · ", h("span", { className: "nb-mono" }, "R"), " take all recs",
         ),
         result ? h("span", { className: "nb-note", role: "status" }, result.error ? `${result.status}: ${result.error}` : result.status) : null,
-        h("button", { type: "button", className: "nb-btn", disabled: picked === 0, onClick: send }, `Send ${picked} answer${picked === 1 ? "" : "s"}`),
+        h("button", { type: "button", className: "nb-btn", disabled: picked === 0 || busy, onClick: send }, `Send ${picked} answer${picked === 1 ? "" : "s"}`),
       ),
     );
   }
@@ -1349,6 +1609,118 @@ function createComponents(React, deps) {
     );
   }
 
+  function HealthAgents({ agents }) {
+    const head = ["Agent", "Model", "Login", "State", "Last active"];
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": "Agents" },
+      h("div", { className: "nb-ph" }, h("h3", null, "Agents"), h("span", { className: "c" }, `${agents.length}`)),
+      agents.length
+        ? h(
+            "div",
+            { className: "nb-scroll" },
+            h(
+              "table",
+              { className: "nb-tbl" },
+              h("thead", null, h("tr", null, head.map((title) => h("th", { key: title, scope: "col" }, title)))),
+              h(
+                "tbody",
+                null,
+                agents.map((a, i) =>
+                  h(
+                    "tr",
+                    { key: `${a.name}-${i}`, "aria-label": a.name },
+                    h("td", null, h("span", { className: `nb-dot ${a.tone}` }), h("b", null, a.name)),
+                    h("td", { className: "nb-mono", title: a.provider || undefined }, a.model),
+                    h("td", null, a.login),
+                    h("td", { className: a.tone === "bad" ? "nb-t-red" : a.tone === "warn" ? "nb-t-amb" : undefined },
+                      a.state, a.note ? h("div", { className: "nb-note" }, a.note) : null),
+                    h("td", null, a.lastActive),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h("div", { className: "nb-empty" }, "No agents in the health part."),
+    );
+  }
+
+  function SubscriptionRow({ view }) {
+    const usage = [
+      view.pct == null ? null : h("span", { className: view.stale ? undefined : `nb-t-${view.tone}` }, `${view.pct}%`),
+      view.amount || null,
+      view.resets || null,
+    ].filter(Boolean);
+    return h(
+      "li",
+      { className: `nb-sub${view.stale ? " stale" : ""}`, "aria-label": view.name },
+      h("div", { className: "t" }, h("b", null, view.name), view.who ? h("span", { className: "nb-note" }, view.who) : null),
+      view.pct == null
+        ? null
+        : h(
+            "div",
+            { className: "nb-bar", role: "progressbar", "aria-label": `${view.name} use`, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": view.pct },
+            h("div", { className: `nb-fill ${view.tone}`, style: { width: `${view.width}%` } }),
+          ),
+      usage.length ? h("div", null, ...usage.flatMap((node, i) => (i ? [SEP, node] : [node]))) : null,
+      view.note ? h("div", { className: "nb-note" }, view.note) : null,
+      view.stale ? h("div", { className: "nb-note" }, `stale: read ${view.read} ago`) : null,
+    );
+  }
+
+  function HealthTab({ snapshot, now }) {
+    const health = isObject(snapshot.health) ? snapshot.health : {};
+    const agents = list(health.agents).map((agent) => healthAgentView(agent, now));
+    const subs = subscriptionsClosestFirst(health.subscriptions).map((sub) => subscriptionView(sub, now));
+    const errors = healthErrors(health.errors);
+    return h(
+      "div",
+      { className: "nb-health" },
+      h(HealthAgents, { agents }),
+      h(
+        "section",
+        { className: "nb-panel", "aria-label": "Subscriptions" },
+        h("div", { className: "nb-ph" }, h("h3", null, "Subscriptions"), h("span", { className: "c" }, "closest to the limit first")),
+        subs.length
+          ? h("ul", { className: "nb-subs" }, subs.map((view, i) => h(SubscriptionRow, { key: `${view.name}-${i}`, view })))
+          : h("div", { className: "nb-empty" }, "No subscriptions in the health part."),
+      ),
+      errors.length ? h("div", { className: "nb-note", "aria-label": "Health errors" }, errors.map((line, i) => h("div", { key: i }, line))) : null,
+    );
+  }
+
+  // Plain text only: every value is a React text child, so markup in the snapshot shows as written.
+  function BriefTab({ snapshot }) {
+    const brief = briefView(snapshot.brief);
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": brief.title },
+      h(
+        "div",
+        { className: "nb-ph" },
+        h("h3", null, brief.title),
+        h("span", { className: "c" }, brief.date, brief.date && (brief.sourceUrl || brief.sourceText) ? SEP : null,
+          brief.sourceUrl ? h(Link, { url: brief.sourceUrl }, "source") : brief.sourceText ? `source: ${brief.sourceText}` : null),
+      ),
+      h(
+        "div",
+        { className: "nb-brief" },
+        brief.sections.length
+          ? brief.sections.map((section, i) =>
+              h(
+                "div",
+                { key: `${section.title}-${i}`, "aria-label": section.title || undefined },
+                section.title ? h("h4", null, section.title) : null,
+                section.lines.length
+                  ? h("ul", { className: "nb-rows" }, section.lines.map((line, j) => h("li", { key: j, className: "nb-full" }, line)))
+                  : h(None),
+              ),
+            )
+          : h("div", { className: "nb-empty" }, "The brief is empty."),
+      ),
+    );
+  }
+
   function ShippingTab({ snapshot, now }) {
     const shipping = isObject(snapshot.shipping) ? snapshot.shipping : {};
     const notes = shippingErrors(snapshot.errors);
@@ -1373,21 +1745,30 @@ function createComponents(React, deps) {
   return function NowPage() {
     const board = React.useSyncExternalStore(deps.store.subscribe, deps.store.snapshot, deps.store.snapshot);
     const [tab, setTab] = React.useState("now");
+    const [theme, setTheme] = React.useState(() => loadTheme(deps.storage));
+    const onTheme = (choice) => {
+      saveTheme(deps.storage, choice);
+      setTheme(themeChoice(choice));
+    };
     const now = useNow();
     const tabs = tabsFor(board.snapshot);
     const active = tabs.some((t) => t.key === tab) ? tab : "now";
     return h(
       "div",
-      { className: "nb-mc" },
+      { className: "nb-mc", "data-theme": theme },
       h("style", null, MC_CSS),
-      h(Header, { board, now, tabs, active, onSelect: setTab }),
+      h(Header, { board, now, tabs, active, onSelect: setTab, theme, onTheme }),
       !board.snapshot
         ? h(Muted, null, "Waiting for the first board from the publisher.")
         : active === "now"
           ? h(NowTab, { snapshot: board.snapshot, now })
           : active === "shipping"
             ? h("div", { className: "nb-ship" }, h(ShippingTab, { snapshot: board.snapshot, now }))
-            : h(Muted, null, "This tab comes in a later phase."),
+            : active === "health"
+              ? h(HealthTab, { snapshot: board.snapshot, now })
+              : active === "brief"
+                ? h(BriefTab, { snapshot: board.snapshot })
+                : h(Muted, null, "This tab comes in a later phase."),
     );
   };
 }
@@ -1398,6 +1779,7 @@ export function createNowPage(React, deps) {
     clock: () => Math.floor(Date.now() / 1000),
     confirm: (question) => globalThis.confirm?.(question) === true,
     ...deps,
+    storage: deps.storage === undefined ? browserStorage() : deps.storage,
   });
 }
 
