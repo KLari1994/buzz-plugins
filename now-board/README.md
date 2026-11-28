@@ -8,7 +8,7 @@ Light and dark mode (Kelc 2026-11-25).
 - Reads the newest canvas (kind 40100) of the private `now-board` channel
   (`1b0705f2-5147-4907-a42c-ee99db280ce5`). The VPS publisher writes it every 60 s; format in
   `ops/now-board/SNAPSHOT.md`. The plugin reads only `v`, `generated_at`, `errors`, `rooms`, `now`,
-  `shipping`, `health` and `brief`, and ignores keys it does not know.
+  `shipping`, `health`, `brief` and `customers_inbox`, and ignores keys it does not know.
 - Reads when the relay is ready and on each new relay session, takes live 40100 events of that channel, and
   re-reads every 60 s. A newer event that does not parse shows an error line and keeps the last good board.
 - Registers one sidebar page, `Now`, a mission-control console (mockup v1, Kelc 2026-11-23; light or dark, below): a header of six
@@ -16,8 +16,8 @@ Light and dark mode (Kelc 2026-11-25).
   `shipping`; "—" where the snapshot has no data, today VPS CPU), a Decisions panel on the left (Open / Answered,
   one scrolling list of cards above a fixed footer), and on the right Agents (Active / All / Problems), Build lanes
   (one slot per pane: green building, amber card held, red stuck, grey free) and a Live feed (merges and closed
-  tickets today, the last release, pages, stuck PRs). Text wraps instead of being cut, with the full text in the
-  hover title; no text is under 12 px and muted text is at least 7:1 on every panel, in both themes. Stuck rows are red. Ages are
+  tickets today, the last release, pages, stuck PRs). Text wraps instead of being cut, with the full text in a
+  details control in each lane slot; no text is under 12 px and muted text is at least 7:1 on every panel, in both themes. Stuck rows are red. Ages are
   computed from absolute times and refresh every 30 s; a board older than 3 min shows "board stale since HH:MM".
   The Shipping, Health, Brief and Pipeline tabs appear only when the snapshot has their key; Now is the default tab
   and the stale banner and age show on every tab.
@@ -42,6 +42,18 @@ Light and dark mode (Kelc 2026-11-25).
   Kelc (2026-11-25) asked for models and plan usage on this tab. That amends the spec's "no models, costs" rule
   for the Health tab only; the Now tab still shows neither. Logins and accounts are account names only.
   Fixture: `fixtures/health.json`.
+- `Customers` tab, from `customers_inbox` (Kelc 2026-11-26: one page where he answers customer tickets): one card
+  per open customer ticket, waiting on Kelc or on nobody first (oldest first), then being built, then declined.
+  Each card: customer and role, the ask, how long it has waited ("3 days", from `filed_at`), a chip (Needs your
+  answer, Reply to approve, Being built, Not building, Nobody owns this in red), Squall's finding and
+  recommendation, the build tickets with their state, and the ticket link. An open decision has `Build it` and
+  `Don't build` (the recommended one marked); an applied one says what was applied and offers only the reversing
+  button. A reply draft shows in full, with its `unverified` items above it in amber as "Check before sending",
+  then `Approve and send` when it is Squall's stored draft (a `draft_id`; closeout's drafts show without it). A sent
+  reply says "Replied <time>". No Edit: ticket-triage's `reply` sends only the stored draft it holds. A missing or
+  stale list is a grey "customer list unavailable since HH:MM" note, never an empty list; its `customer list`
+  error shows there, not in the banner. The header gets a seventh stat, *Customers waiting*. Fixture:
+  `fixtures/customers.json`.
 - `Brief` tab (read-only), from `brief`: the title, the date, the source (a link when it is an http(s) url, else
   its path as text), then each section's title and lines ("none" when a section has no lines). Plain text only:
   every value is a React text child, never HTML. Fixture: `fixtures/brief.json`.
@@ -74,6 +86,12 @@ access, empty text) is "failed: <reason>".
   it.` There is no reply when N is not open (already answered). An answer that will not file is retried each poll
   and raises a lane-notify alert after 12 tries. With no reply, check the relay (`journalctl --user -u
   buzz-hub-relay`).
+- Customers tab buttons ask in the card itself (an in-page confirm naming the customer; Buzz desktop's
+  `window.confirm` does not ask). `Build it` / `Don't build` post exactly a Decisions-panel answer, `Decision 561:
+  yes` or `Decision 561: no` in hq mentioning Tifa, filed by the same `decision-answer` path. `Approve and send`
+  posts `reply approve SYN3-576 <draft_id>` in the now-board channel; the publisher runs ticket-triage's `reply
+  approve` for Kelc's message only and answers in thread `ok: …` or `error: …` (ops/now-board/README.md). It is
+  irreversible: the customer gets the email.
 
 No stop, reassign or re-prioritise. No host commands or keys: `inject = ["react", "pages", "relay"]`. The only
 thing stored is the theme pick, under `highwind.now-board.theme` in this device's localStorage (the plugin API has

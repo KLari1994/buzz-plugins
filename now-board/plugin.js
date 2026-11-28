@@ -23,6 +23,7 @@ const MAX_POST_CHARS = 500;
 // Tabs of later phases appear when the publisher starts writing their key.
 const TABS = [
   { key: "now", title: "Now" },
+  { key: "customers_inbox", title: "Customers" },
   { key: "shipping", title: "Shipping" },
   { key: "health", title: "Health" },
   { key: "brief", title: "Brief" },
@@ -492,11 +493,29 @@ export function agentLine(agent, nowSeconds) {
   return last?.title ? `idle, last did ${words(last.title)} at ${clockTime(last.at)}` : "idle";
 }
 
-/** A lane slot: tone bad (stuck), build (working), held (a card, not started) or free; label and full title. */
+/** Every job on an agent tile, stuck first, plus a final row for jobs the snapshot cut. */
+export function agentJobs(agent, nowSeconds) {
+  const rows = stuckFirst(agent?.jobs).map((job) => {
+    const age = ageSince(job?.since, nowSeconds);
+    return {
+      ref: words(job?.ref),
+      url: safeUrl(job?.url),
+      title: words(job?.title),
+      status: words(job?.stage) ? `${words(job.stage)}${age ? ` ${age}` : ""}` : age,
+      why: job?.stuck && words(job?.why) ? `stuck: ${words(job.why)}` : "",
+    };
+  });
+  const more = Number(agent?.more);
+  if (Number.isFinite(more) && more > 0) rows.push({ ref: "", url: null, title: "", status: "", why: "", more, text: `+${more} more not in the snapshot` });
+  return rows;
+}
+
+/** A lane slot: tone bad (stuck), build (working), held (a card, not started) or free; label, full title and link. */
 export function laneSlot(pane, nowSeconds) {
   const ticket = words(pane?.ticket);
-  const held = !!ticket && (!pane?.working || pane?.stage === "waiting");
-  const tone = pane?.stuck ? "bad" : pane?.working && !held ? "build" : held ? "held" : "free";
+  const idle = pane?.stage === "idle";
+  const held = !idle && !!ticket && (!pane?.working || pane?.stage === "waiting");
+  const tone = pane?.stuck ? "bad" : idle ? "free" : pane?.working && !held ? "build" : held ? "held" : "free";
   const age = ageSince(pane?.since, nowSeconds);
   const title = joinDots([
     words(pane?.pane),
@@ -505,10 +524,24 @@ export function laneSlot(pane, nowSeconds) {
     words(pane?.next) ? `next: ${words(pane.next)}` : "",
     pane?.stuck && words(pane?.why) ? `stuck: ${words(pane.why)}` : "",
   ]);
-  return { id: words(pane?.pane) || "?", label: ticket || (pane?.working ? words(pane?.stage) || "working" : "free"), tone, title };
+  const url = safeUrl(pane?.url) || ticketUrl(ticket);
+  return { id: words(pane?.pane) || "?", label: ticket || (pane?.working ? words(pane?.stage) || "working" : "free"), tone, title, url: url || null };
 }
 
 const CI_QUEUE = /queue/;
+const CRM_PULL = /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\//;
+const CRM_PULL_DEFAULT = "https://github.com/Syntropic-LLP/Syntropic/pull/";
+
+function crmPullPrefix(release) {
+  for (const group of ["stuck", "waiting", "released", "switch_off"]) {
+    for (const row of list(release?.[group])) {
+      const url = safeUrl(row.url);
+      const match = url?.match(CRM_PULL);
+      if (match) return match[0];
+    }
+  }
+  return CRM_PULL_DEFAULT;
+}
 
 /** The six header stats, in the mockup's order: { key, label, value, sub, tone }. Missing data shows "—". */
 export function statCards(snapshot, nowSeconds) {
@@ -521,14 +554,44 @@ export function statCards(snapshot, nowSeconds) {
   const jobs = agents.flatMap((a) => list(a.jobs));
   const cards = jobs.filter((job) => /^t_/.test(words(job.ref)));
   const held = cards.filter((job) => job.stuck || job.stage === "blocked").length;
-  const prs = list(board.lanes).flatMap((lane) => list(lane.prs));
+  const lanes = list(board.lanes);
+  const prs = lanes.flatMap((lane) => list(lane.prs));
   const release = isObject(snapshot?.shipping?.release) ? snapshot.shipping.release : null;
-  const failing = prs.filter((pr) => pr.checks === "failing" || pr.stuck).length + list(release?.stuck).length;
-  const running = prs.filter((pr) => pr.checks === "running").length;
+  const prefix = crmPullPrefix(release);
+  const seen = new Set();
+  const crmPrs = [];
+  for (const pr of prs) {
+    const url = safeUrl(pr.url);
+    if (!url || !url.startsWith(prefix) || seen.has(url)) continue;
+    seen.add(url);
+    crmPrs.push(pr);
+  }
+  const failingKeys = new Set();
+  for (const pr of crmPrs) if (pr.checks === "failing" || pr.stuck) failingKeys.add(safeUrl(pr.url));
+  for (const [index, row] of list(release?.stuck).entries()) failingKeys.add(safeUrl(row.url) || `stuck:${words(row.number)}:${index}`);
+  const failing = failingKeys.size;
+  const running = crmPrs.filter((pr) => pr.checks === "running").length;
+  const cancelled = crmPrs.filter((pr) => pr.checks === "cancelled").length;
+  const unread = lanes.filter((lane) => words(lane.error).trim()).length;
+  const incomplete = lanes.length === 0 || unread > 0;
+  const laneWord = `${unread} lane${unread === 1 ? "" : "s"} unread`;
   const queued = prs.filter((pr) => CI_QUEUE.test(words(pr.merge))).length;
   const today = etDay(nowSeconds);
   const releasedToday = (rows) => list(rows).filter((pr) => Number.isFinite(pr.release_at) && etDay(pr.release_at) === today).length;
   const released = release ? releasedToday(release.released) + releasedToday(release.switch_off) : null;
+  const cut = (rows, total) => Number.isFinite(total) && total > list(rows).length;
+  const rowsCut = !!release && (cut(release.released, release.counts?.released) || cut(release.switch_off, release.counts?.switch_off));
+  const ciValue = failing ? "failing" : incomplete ? "incomplete" : running ? "running" : cancelled ? "cancelled" : "green";
+  const ciTone = failing ? "red" : incomplete || running || cancelled ? "amb" : "grn";
+  const ciSub = failing
+    ? joinDots([`${failing} PR${failing === 1 ? "" : "s"} failing or stuck`, incomplete ? laneWord : ""])
+    : incomplete
+      ? laneWord
+      : running
+        ? `${running} PR${running === 1 ? "" : "s"} running`
+        : cancelled
+          ? `${cancelled} PR${cancelled === 1 ? "" : "s"} cancelled`
+          : queued ? `${queued} in the merge queue` : "queue empty";
   return [
     { key: "needs", label: "Needs you", value: String(decisions.length), tone: decisions.length ? "amb" : "",
       sub: joinDots([`decision${decisions.length === 1 ? "" : "s"} open`, pages ? `${pages} page${pages === 1 ? "" : "s"}` : ""]) },
@@ -536,10 +599,9 @@ export function statCards(snapshot, nowSeconds) {
       sub: joinDots([`${stuck} stuck`, `${agents.length - active.length} idle`]) },
     { key: "board", label: "Board", value: String(cards.length), tone: "", sub: joinDots(["cards running", held ? `${held} blocked or stuck` : ""]) },
     { key: "cpu", label: "VPS CPU", value: "—", tone: "", sub: "not in the board snapshot" },
-    { key: "ci", label: "CRM CI", value: failing ? "failing" : running ? "running" : "green", tone: failing ? "red" : running ? "amb" : "grn",
-      sub: failing ? `${failing} PR${failing === 1 ? "" : "s"} failing or stuck` : queued ? `${queued} in the merge queue` : "queue empty" },
-    { key: "released", label: "Released today", value: released == null ? "—" : String(released), tone: "",
-      sub: release ? `${releasedToday(release.switch_off)} behind a switch` : "no shipping part" },
+    { key: "ci", label: "CRM CI", value: ciValue, tone: ciTone, sub: ciSub },
+    { key: "released", label: "Released today", value: released == null ? "—" : rowsCut ? `≥${released}` : String(released), tone: "",
+      sub: release ? joinDots([`${releasedToday(release.switch_off)} behind a switch`, rowsCut ? "some rows cut" : ""]) : "no shipping part" },
   ];
 }
 
@@ -551,7 +613,8 @@ export function feedEvents(snapshot, max = 40) {
   for (const [name, rows] of Object.entries(byAgent)) {
     for (const row of list(rows)) {
       const what = joinDots([words(row.ref), words(row.title)]);
-      events.push({ at: row.at, tone: "grn", url: row.url, text: name === "Closed tickets" ? `closed ${what}` : `${name} merged ${what}` });
+      const text = name === "Closed tickets" ? `closed ${what}` : /^t_/.test(words(row.ref)) ? `${name} completed card ${what}` : `${name} merged ${what}`;
+      events.push({ at: row.at, tone: "grn", url: row.url, text });
     }
   }
   const last = snapshot?.shipping?.release?.last;
@@ -572,11 +635,11 @@ export function feedEvents(snapshot, max = 40) {
 }
 
 /**
- * Decision panel state: the focused card, the picked answer per item id, and what this board sent.
- * Actions: move (delta, count), pick (id, answer; the same answer again un-picks), recommended (items),
+ * Decision panel state: the focused card, the picked answer per item id, the typed draft per item id,
+ * and what this board sent. Actions: move (delta, count), pick (id, answer, typed), recommended (items),
  * sent (entries, at).
  */
-export const DECISIONS_START = Object.freeze({ focus: 0, picks: Object.freeze({}), answered: Object.freeze([]) });
+export const DECISIONS_START = Object.freeze({ focus: 0, picks: Object.freeze({}), drafts: Object.freeze({}), answered: Object.freeze([]) });
 
 export function decisionsReducer(state, action) {
   switch (action.type) {
@@ -585,24 +648,41 @@ export function decisionsReducer(state, action) {
       return count ? { ...state, focus: Math.min(count - 1, Math.max(0, state.focus + action.delta)) } : state;
     }
     case "pick": {
+      const id = action.id;
       const answer = words(action.answer);
       const picks = { ...state.picks };
-      if (!answer.trim() || (picks[action.id] === answer && !action.typed)) delete picks[action.id];
-      else picks[action.id] = answer;
-      return { ...state, picks };
+      const drafts = { ...state.drafts };
+      if (action.typed) {
+        if (answer) drafts[id] = answer;
+        else delete drafts[id];
+        delete picks[id];
+      } else {
+        if (!answer.trim() || picks[id] === answer) delete picks[id];
+        else picks[id] = answer;
+        delete drafts[id];
+      }
+      return { ...state, picks, drafts };
     }
     case "recommended": {
       const picks = { ...state.picks };
+      const drafts = { ...state.drafts };
       for (const item of list(action.items)) {
         const rec = decisionOptions(item).find((o) => o.recommended);
-        if (rec && isObject(item.reply)) picks[words(item.id)] = rec.key;
+        if (rec && isObject(item.reply)) {
+          picks[words(item.id)] = rec.key;
+          delete drafts[words(item.id)];
+        }
       }
-      return { ...state, picks };
+      return { ...state, picks, drafts };
     }
     case "sent": {
       const picks = { ...state.picks };
-      for (const entry of action.entries) delete picks[entry.id];
-      return { ...state, picks, answered: [...action.entries.map((e) => ({ ...e, at: action.at })), ...state.answered] };
+      const drafts = { ...state.drafts };
+      for (const entry of action.entries) {
+        delete picks[entry.id];
+        delete drafts[entry.id];
+      }
+      return { ...state, picks, drafts, answered: [...action.entries.map((e) => ({ ...e, at: action.at })), ...state.answered] };
     }
     default:
       return state;
@@ -749,6 +829,163 @@ export function briefView(brief) {
       title: words(section.title).trim(),
       lines: (Array.isArray(section.lines) ? section.lines : []).map(words).filter((line) => line.trim()),
     })),
+  };
+}
+
+// ---------------------------------------------------------------- customers (approvals)
+
+/** "3 days", "1 day", "5 hours", "40 min": a customer's wait, from an absolute time. "" when unknown. */
+export function waitWords(at, nowSeconds) {
+  if (!Number.isFinite(at)) return "";
+  const s = Math.max(0, nowSeconds - at);
+  const plural = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  if (s >= DAY) return plural(Math.floor(s / DAY), "day");
+  if (s >= 3600) return plural(Math.floor(s / 3600), "hour");
+  return `${Math.floor(s / 60)} min`;
+}
+
+export const BUILD_ANSWERS = Object.freeze({ yes: "Build it", no: "Don't build" });
+const DRAFT_ID = /^[0-9a-f]{6,64}$/;
+const isCustomersError = (e) => words(e?.source) === "customer list";
+
+/** The status chip: { text, tone } (tone red | amb | grn | idle). */
+export function customerChip(ticket) {
+  const bucket = words(ticket?.bucket);
+  if (bucket === "building") return { text: "Being built", tone: "grn" };
+  if (bucket === "declined") return { text: "Not building", tone: "idle" };
+  if (bucket === "waiting_kelc") {
+    if (ticket.decision?.section !== "open" && words(ticket.reply?.draft)) return { text: "Reply to approve", tone: "amb" };
+    return { text: "Needs your answer", tone: "amb" };
+  }
+  return { text: "Nobody owns this", tone: "red" };
+}
+
+/**
+ * The decision controls: { appliedText, buttons: [{ answer: "yes"|"no", label, recommended }] }. An open
+ * decision offers both; an applied one says what was applied and offers only the reversing button; an answered
+ * one (or one with no reply template) offers none.
+ */
+export function decisionControls(decision) {
+  if (!isObject(decision)) return { appliedText: "", buttons: [] };
+  const applied = decision.section === "applied" && (decision.applied === "yes" || decision.applied === "no") ? decision.applied : null;
+  const appliedText = decision.section === "applied"
+    ? `Applied on the recommendation: ${applied ? BUILD_ANSWERS[applied].toLowerCase() : "see decision " + words(decision.n)}`
+    : decision.section === "answered" ? `Decision ${words(decision.n)} answered` : "";
+  if (!isObject(decision.reply) || !["open", "applied"].includes(decision.section)) return { appliedText, buttons: [] };
+  const answers = applied ? [applied === "yes" ? "no" : "yes"] : ["yes", "no"];
+  return { appliedText, buttons: answers.map((answer) => ({ answer, label: BUILD_ANSWERS[answer], recommended: decision.recommended === answer })) };
+}
+
+/**
+ * Build it / Don't build for a customer ticket: exactly the Decisions panel's answer (needsYouAnswer, the
+ * decision's reply template: `Decision 561: yes` in hq, mentioning Tifa), so buzz-hub's decision-answer path
+ * files it. The confirm names the customer and what the answer does.
+ */
+export function customerDecisionPost(ticket, rooms, answer) {
+  const decision = ticket?.decision;
+  if (!decisionControls(decision).buttons.some((b) => b.answer === answer)) throw new Error("This ticket takes no such answer here");
+  const built = needsYouAnswer({ reply: decision.reply, options: [] }, rooms, answer);
+  const who = words(ticket.customer) || "the customer";
+  return { ...built, confirm: `Send "${built.content}" to ${words(decision.reply.to) || "Tifa"} (${built.room})? ${BUILD_ANSWERS[answer]}: ${who}'s ${words(ticket.key)}.` };
+}
+
+/** Whether this ticket's reply can be approved here: Squall's stored draft (it has a draft_id), not yet sent. */
+export function canApproveReply(ticket) {
+  const r = ticket?.reply;
+  return isObject(r) && r.approvable === true && r.state === "draft" && !!words(r.draft).trim() && DRAFT_ID.test(words(r.draft_id));
+}
+
+/**
+ * Approve and send: `reply approve SYN3-574 <draft_id>` in the now-board channel. The publisher runs ticket-triage's
+ * `reply approve` for Kelc's message only, which sends that exact stored draft and refuses a stale id.
+ */
+export function replyApprovePost(ticket) {
+  if (!canApproveReply(ticket)) throw new Error("This reply cannot be approved here");
+  const key = words(ticket.key);
+  if (!/^SYN3-\d+$/.test(key)) throw new Error("This ticket has no SYN3 key");
+  const who = words(ticket.customer) || "the customer";
+  return {
+    channel: CHANNEL, room: "now-board", mentions: [],
+    content: `reply approve ${key} ${ticket.reply.draft_id}`,
+    confirm: `Send this reply to ${who} (${key}) now? It goes to the customer and cannot be taken back.`,
+  };
+}
+
+/** The reply part of a card: { mode: approve | draft | sending | sent | none, draft, unverified, sentText }. */
+export function replyView(ticket, nowSeconds) {
+  const r = isObject(ticket?.reply) ? ticket.reply : {};
+  const draft = words(r.draft);
+  const unverified = (Array.isArray(r.unverified) ? r.unverified : []).map(words).filter((u) => u.trim());
+  if (r.state === "sent") {
+    const at = finite(r.sent_at);
+    return { mode: "sent", draft: "", unverified: [], sentText: at ? `Replied ${etDay(at)} ${etClock(at)} ET (${waitWords(at, nowSeconds)} ago)` : "Replied" };
+  }
+  if (r.state === "approved") return { mode: "sending", draft, unverified, sentText: "" };
+  if (!draft.trim()) return { mode: "none", draft: "", unverified: [], sentText: "" };
+  return { mode: canApproveReply(ticket) ? "approve" : "draft", draft, unverified, sentText: "" };
+}
+
+/** The tab's state: { available, note, rows, cutDeclined, asOf }. An unavailable list is a note, never "all clear". */
+export function customersView(inbox, nowSeconds) {
+  const ci = isObject(inbox) ? inbox : {};
+  if (ci.available !== true) {
+    const since = finite(ci.unavailable_since);
+    const why = words(ci.error).trim();
+    return { available: false, rows: [], cutDeclined: 0, asOf: null,
+             note: `customer list unavailable${since ? ` since ${clockTime(since)}` : ""}${why ? ` (${why})` : ""}` };
+  }
+  const rows = list(ci.tickets).map((t) => ({
+    ticket: t,
+    who: [words(t.customer) || "unknown customer", words(t.role)].filter(Boolean).join(SEP),
+    wait: waitWords(finite(t.filed_at), nowSeconds),
+    chip: customerChip(t),
+  }));
+  return { available: true, rows, cutDeclined: finite(ci.cut?.declined) ?? 0, asOf: finite(ci.as_of), note: "" };
+}
+
+/** The header's Customers waiting stat, or [] when the snapshot has no customers_inbox. */
+export function customersStat(snapshot) {
+  const ci = snapshot?.customers_inbox;
+  if (!isObject(ci)) return [];
+  const n = finite(snapshot.now?.customers_waiting);
+  if (ci.available !== true || n == null) return [{ key: "customers", label: "Customers waiting", value: "—", tone: "", sub: "customer list unavailable" }];
+  const replies = finite(ci.counts?.replies_to_approve) ?? 0;
+  return [{ key: "customers", label: "Customers waiting", value: String(n), tone: n ? "amb" : "",
+            sub: replies ? `${replies} repl${replies === 1 ? "y" : "ies"} to approve` : "on you or nobody" }];
+}
+
+/**
+ * The Customers tab's in-page confirm (Buzz desktop's window.confirm returns false without asking): one open
+ * question at a time, { owner, question, answer(yes) }; a new ask cancels the open one.
+ */
+export function createCustomerAsks() {
+  let open = null;
+  const listeners = new Set();
+  const emit = () => listeners.forEach((listener) => listener());
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    snapshot: () => open,
+    ask(owner, question) {
+      open?.answer(false);
+      return new Promise((resolve) => {
+        const entry = {
+          owner,
+          question,
+          answer(yes) {
+            if (open === entry) {
+              open = null;
+              emit();
+            }
+            resolve(yes === true);
+          },
+        };
+        open = entry;
+        emit();
+      });
+    },
   };
 }
 
@@ -971,7 +1208,7 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-dec{flex:1 1 auto;min-height:0;overflow-y:auto;padding:8px;outline:none}
 .nb-d{border:1px solid var(--line);border-radius:9px;padding:10px 11px;margin-bottom:8px;background:var(--card)}
 .nb-d.foc{border-color:var(--blu)}
-.nb-d.done{opacity:.75}
+.nb-d.done{border-color:var(--line);background:var(--panel)}
 .nb-dh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px}
 .nb-num{font-weight:700;color:var(--blu)}
 .nb-tag{font-size:12px;padding:0 7px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
@@ -1004,6 +1241,7 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-ag{border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--card);min-width:0}
 .nb-ag .n{font-weight:600;overflow-wrap:anywhere}
 .nb-ag .w{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+.nb-jobs{margin:2px 0 0;padding-left:1em;display:grid;gap:2px;font-size:12px;color:var(--mut);overflow-wrap:anywhere}
 .nb-ag.run{border-color:var(--grn-line)}.nb-ag.warn{border-color:var(--amb-line)}.nb-ag.bad{border-color:var(--red-line)}
 .nb-ag details summary{color:var(--mut);font-size:12px;cursor:pointer}
 .nb-lanes{padding:9px;display:grid;gap:8px}
@@ -1015,6 +1253,9 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-pn.build{background:var(--build-bg);border-color:var(--build-line);color:var(--grn)}
 .nb-pn.held{background:var(--held-bg);border-color:var(--held-line);color:var(--amb)}
 .nb-pn.bad{background:var(--bad-bg);border-color:var(--red-line);color:var(--red)}
+.nb-pn details{width:100%;color:var(--mut)}
+.nb-pn details summary{cursor:pointer;font-size:12px}
+.nb-pn-full{display:block;text-align:left;overflow-wrap:anywhere}
 .nb-rows{margin:0;padding-left:1em;display:grid;gap:2px;font-size:12.5px}
 .nb-rows .bad{color:var(--red);font-weight:600}
 .nb-feed{padding:6px 10px;max-height:240px;overflow-y:auto}
@@ -1042,6 +1283,22 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-brief{padding:9px 12px;display:grid;gap:10px}
 .nb-brief h4{margin:0 0 4px;font-size:13px}
 .nb-theme{margin-top:2px}
+.nb-cust{display:grid;gap:10px}
+.nb-cc{border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:var(--card);display:grid;gap:7px;min-width:0}
+.nb-cc.red{border-color:var(--red-line)}.nb-cc.amb{border-color:var(--amb-line)}
+.nb-cc .t{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.nb-cc .who{font-weight:600;overflow-wrap:anywhere}
+.nb-cc .ask{font-size:14px;overflow-wrap:anywhere}
+.nb-cc .sec{font-size:12.5px;overflow-wrap:anywhere;white-space:pre-wrap}
+.nb-cc .sec b{color:var(--mut);font-weight:600}
+.nb-chip{font-size:12px;font-weight:600;padding:0 8px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+.nb-chip.red{color:var(--red);border-color:var(--red-line)}.nb-chip.amb{color:var(--amb);border-color:var(--amb-line)}.nb-chip.grn{color:var(--grn);border-color:var(--grn-line)}
+.nb-draft{border:1px solid var(--line);border-radius:7px;padding:8px 10px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere}
+.nb-check{color:var(--amb);font-size:12.5px}
+.nb-check ul{margin:2px 0 0;padding-left:1.2em}
+.nb-acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.nb-cask{border:1px solid var(--amb);border-radius:8px;padding:8px 10px;background:var(--panel);display:grid;gap:6px}
+.nb-cask .q{white-space:pre-wrap;overflow-wrap:anywhere;font-weight:600}
 `;
 
 function createComponents(React, deps) {
@@ -1113,8 +1370,9 @@ function createComponents(React, deps) {
     const generated = Number.isFinite(snapshot?.generated_at) ? snapshot.generated_at : eventAt;
     const stale = snapshot ? staleSince({ generated_at: generated }, now) : null;
     const hasShipping = isObject(snapshot?.shipping);
-    const errors = list(snapshot?.errors).filter((e) => !(hasShipping && isShippingError(e)));
-    const stats = snapshot ? statCards(snapshot, now) : [];
+    const hasCustomers = isObject(snapshot?.customers_inbox);   // its errors show as the tab's grey note
+    const errors = list(snapshot?.errors).filter((e) => !(hasShipping && isShippingError(e)) && !(hasCustomers && isCustomersError(e)));
+    const stats = snapshot ? [...statCards(snapshot, now), ...customersStat(snapshot)] : [];
     return h(
       React.Fragment,
       null,
@@ -1202,16 +1460,16 @@ function createComponents(React, deps) {
     );
   }
 
-  function DecisionCard({ item, now, focused, pick, dispatch }) {
+  function DecisionCard({ item, now, focused, pick, draft, sent, dispatch }) {
     const options = decisionOptions(item);
     const shown = item.cut === true ? list(item.options) : options;
     const replies = decisionReplies(item);
     const full = words(item.question);
     const answerable = isObject(item.reply);
-    const typed = pick != null && !options.some((o) => o.key === pick) && !replies.some((r) => r.code === pick);
+    const hasDraft = draft != null && draft !== "";
     return h(
       "article",
-      { className: `nb-d${focused ? " foc" : ""}`, "aria-label": item.num ? `Decision ${words(item.num)}` : words(item.summary) || words(item.question) },
+      { className: `nb-d${focused ? " foc" : ""}`, "data-id": words(item.id), "aria-label": item.num ? `Decision ${words(item.num)}` : words(item.summary) || words(item.question) },
       h(
         "div",
         { className: "nb-dh" },
@@ -1220,6 +1478,9 @@ function createComponents(React, deps) {
         h("span", { className: "nb-age" }, askedText(item, now)),
       ),
       h("div", { className: "nb-q" }, words(item.summary) || full),
+      sent
+        ? h("div", { className: "nb-note" }, `sent ${clockTime(sent.at)}, still open on Tifa's board`)
+        : null,
       item.kind === "decision" && (full || shown.length)
         ? h(
             "details",
@@ -1241,13 +1502,13 @@ function createComponents(React, deps) {
         ? h(
             "div",
             { className: "nb-opts" },
-            options.map((option) => h(OptionRow, { key: option.key, item, option, picked: pick === option.key, dispatch })),
+            options.map((option) => h(OptionRow, { key: option.key, item, option, picked: !hasDraft && pick === option.key, dispatch })),
             replies.length
               ? h("div", { className: "nb-codes" },
                   replies.map((r) =>
                     h("button", {
-                      key: r.code, type: "button", className: `nb-o${pick === r.code ? " sel" : ""}`, style: { width: "auto" },
-                      "aria-pressed": pick === r.code, title: r.hint || undefined,
+                      key: r.code, type: "button", className: `nb-o${!hasDraft && pick === r.code ? " sel" : ""}`, style: { width: "auto" },
+                      "aria-pressed": !hasDraft && pick === r.code, title: r.hint || undefined,
                       onClick: () => dispatch({ type: "pick", id: words(item.id), answer: r.code }),
                     }, r.code)))
               : null,
@@ -1258,7 +1519,7 @@ function createComponents(React, deps) {
               h("input", {
                 "aria-label": `Your answer to ${item.num ? words(item.num) : words(item.id)}`,
                 placeholder: "type an answer",
-                value: typed ? pick : "",
+                value: draft ?? "",
                 maxLength: MAX_POST_CHARS,
                 onChange: (event) => dispatch({ type: "pick", id: words(item.id), answer: event.target.value, typed: true }),
               }),
@@ -1285,26 +1546,50 @@ function createComponents(React, deps) {
     const [view, setView] = React.useState("open");
     const [result, setResult] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
-    const sentIds = new Set(state.answered.map((e) => e.id));
-    const open = items.filter((item) => !sentIds.has(words(item.id)));
-    const picked = open.filter((item) => state.picks[words(item.id)] != null).length;
+    const open = items;
+    const drafts = state.drafts ?? {};
+    const sentBy = new Map();
+    for (const entry of state.answered) if (!sentBy.has(entry.id)) sentBy.set(entry.id, entry);
+    // The snapshot, not local memory, says what is open: a decision it still lists stays out of Answered.
+    const openIds = new Set(open.map((item) => words(item.id)));
+    const answered = state.answered.filter((entry) => !openIds.has(entry.id));
+    const answerFor = (item) => {
+      const id = words(item.id);
+      const draft = words(drafts[id]).trim();
+      return draft || state.picks[id];
+    };
+    const picked = open.filter((item) => answerFor(item) != null).length;
     // Only answers the relay took move to Answered; one it did not take stays picked, so Send retries it.
     const send = async () => {
       if (busy) return;
       setBusy(true);
       setResult({ status: "sending…" });
-      const outcome = await sendAnswers(deps.relay.snapshot().session, open, rooms, state.picks, deps.confirm);
+      const answers = {};
+      for (const item of open) {
+        const answer = answerFor(item);
+        if (answer != null) answers[words(item.id)] = answer;
+      }
+      const outcome = await sendAnswers(deps.relay.snapshot().session, open, rooms, answers, deps.confirm);
       if (outcome.sent.length) dispatch({ type: "sent", entries: outcome.sent, at: deps.clock() });
       setBusy(false);
       setResult(outcome);
     };
     const onKeyDown = (event) => {
+      if (event.target !== event.currentTarget) return;
       if (view !== "open" || TYPING.has(event.target?.tagName) || event.metaKey || event.ctrlKey || event.altKey) return;
       const key = String(event.key || "");
       const focused = open[Math.min(state.focus, open.length - 1)];
+      const move = (delta) => {
+        dispatch({ type: "move", delta, count: open.length });
+        if (!open.length) return;
+        const next = open[Math.min(open.length - 1, Math.max(0, state.focus + delta))];
+        const id = words(next?.id).replace(/["\\]/g, "\\$&");
+        const card = id ? event.currentTarget?.querySelector?.(`[data-id="${id}"]`) : null;
+        if (typeof card?.scrollIntoView === "function") card.scrollIntoView({ block: "nearest" });
+      };
       let handled = true;
-      if (key === "j" || key === "J") dispatch({ type: "move", delta: 1, count: open.length });
-      else if (key === "k" || key === "K") dispatch({ type: "move", delta: -1, count: open.length });
+      if (key === "j" || key === "J") move(1);
+      else if (key === "k" || key === "K") move(-1);
       else if (key === "r" || key === "R") dispatch({ type: "recommended", items: open });
       else if (key === "Enter") send();
       else if (/^[a-h]$/i.test(key) && focused && decisionOptions(focused).some((o) => o.key === key.toLowerCase()) && isObject(focused.reply)) {
@@ -1314,7 +1599,7 @@ function createComponents(React, deps) {
     };
     const tabs = [
       { key: "open", title: `Open ${open.length}` },
-      { key: "answered", title: `Answered ${state.answered.length}` },
+      { key: "answered", title: `Answered ${answered.length}` },
     ];
     return h(
       "section",
@@ -1326,10 +1611,13 @@ function createComponents(React, deps) {
         view === "open"
           ? open.length
             ? open.map((item, i) =>
-                h(DecisionCard, { key: words(item.id) || i, item, now, focused: i === state.focus, pick: state.picks[words(item.id)], dispatch }))
+                h(DecisionCard, {
+                  key: words(item.id) || i, item, now, focused: i === state.focus,
+                  pick: state.picks[words(item.id)], draft: drafts[words(item.id)], sent: sentBy.get(words(item.id)), dispatch,
+                }))
             : h("div", { className: "nb-empty" }, "Nothing needs you.")
-          : state.answered.length
-            ? state.answered.map((entry, i) => h(AnsweredCard, { key: `${entry.id}-${i}`, entry, now }))
+          : answered.length
+            ? answered.map((entry, i) => h(AnsweredCard, { key: `${entry.id}-${i}`, entry, now }))
             : h("div", { className: "nb-empty" }, "Nothing answered from this board yet. Applied decisions stay in Tifa's chat."),
       ),
       h(
@@ -1350,12 +1638,28 @@ function createComponents(React, deps) {
   function AgentTile({ agent, rooms, now }) {
     const tone = agentTone(agent);
     const line = agentLine(agent, now);
+    const jobs = agentJobs(agent, now);
     const canNudge = !!agent.room && HEX64.test(words(agent.pubkey));
     return h(
       "div",
       { className: `nb-ag ${tone}`, "aria-label": words(agent.name) },
       h("div", { className: "n" }, h("span", { className: `nb-dot ${tone}` }), words(agent.name)),
       h("div", { className: "w", title: line }, line),
+      jobs.length
+        ? h("ul", { className: "nb-jobs" }, jobs.map((job, i) => h(
+            "li",
+            { key: i },
+            job.more
+              ? job.text
+              : h(
+                  "span",
+                  null,
+                  job.ref ? (job.url ? h(Link, { url: job.url }, job.ref) : job.ref) : null,
+                  job.ref && (job.title || job.status || job.why) ? " " : null,
+                  joinDots([job.title, job.status, job.why]),
+                ),
+          )))
+        : null,
       canNudge
         ? h("details", null, h("summary", null, "nudge"),
             h(PostBox, { label: `Nudge ${words(agent.name)}`, placeholder: "short note", build: (text) => agentNudge(agent, rooms, text) }))
@@ -1425,7 +1729,13 @@ function createComponents(React, deps) {
             panes.map((pane, i) => {
               const slot = laneSlot(pane, now);
               return h("div", { key: `${slot.id}-${i}`, className: `nb-pn ${slot.tone}`, title: slot.title, "aria-label": slot.title },
-                h("span", null, slot.id), h("span", null, slot.label));
+                h("span", null, slot.id),
+                slot.url
+                  ? h("a", { href: slot.url, target: "_blank", rel: "noopener noreferrer" }, slot.label)
+                  : h("span", null, slot.label),
+                h("details", null,
+                  h("summary", { "aria-label": `${slot.id} details` }, "details"),
+                  h("span", { className: "nb-pn-full" }, slot.title)));
             }),
           )
         : null,
@@ -1733,6 +2043,145 @@ function createComponents(React, deps) {
     );
   }
 
+  // ---- Customers tab: one card per open customer ticket, Kelc's approvals in place
+  const customerAsks = deps.customerAsks ?? createCustomerAsks();
+
+  /** The open question for this card, with Confirm send and Cancel; nothing when none is open here. */
+  function CardConfirm({ owner }) {
+    const ask = React.useSyncExternalStore(customerAsks.subscribe, customerAsks.snapshot, customerAsks.snapshot);
+    if (!ask || ask.owner !== owner) return null;
+    return h(
+      "div",
+      { className: "nb-cask", role: "alertdialog", "aria-label": "Confirm send" },
+      h("div", { className: "q" }, ask.question),
+      h(
+        "div",
+        { className: "nb-acts" },
+        h("button", { type: "button", className: "nb-btn", onClick: () => ask.answer(true) }, "Confirm send"),
+        h("button", { type: "button", onClick: () => ask.answer(false) }, "Cancel"),
+      ),
+    );
+  }
+
+  function CustomerCard({ row, rooms, now }) {
+    const t = row.ticket;
+    const key = words(t.key);
+    const [result, setResult] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const controls = decisionControls(t.decision);
+    const reply = replyView(t, now);
+    const builds = list(t.build_tickets);
+
+    // Ask in the card, then post as Kelc and wait for the relay (postAndConfirm: "sent" only once it took it).
+    async function act(build) {
+      if (busy) return;
+      let built;
+      try {
+        built = build();
+      } catch (error) {
+        setResult({ status: "failed", error: error.message });
+        return;
+      }
+      setBusy(true);
+      if (!(await customerAsks.ask(key, built.confirm))) {
+        setBusy(false);
+        setResult({ status: "cancelled: you did not confirm" });
+        return;
+      }
+      setResult({ status: "sending…" });
+      const outcome = await postAndConfirm(deps.relay.snapshot().session, built, deps.timers ?? globalThis);
+      setBusy(false);
+      setResult(outcome.ok ? { status: "sent" } : { status: outcome.status, error: outcome.error });
+    }
+
+    return h(
+      "li",
+      { className: `nb-cc ${row.chip.tone}`, "aria-label": `${key} ${words(t.customer)}` },
+      h(
+        "div",
+        { className: "t" },
+        h("span", { className: "who" }, row.who),
+        h("span", { className: `nb-chip ${row.chip.tone}` }, row.chip.text),
+        row.wait ? h("span", { className: "nb-age" }, `waiting ${row.wait}`) : null,
+      ),
+      h("div", { className: "ask" }, words(t.ask) || words(t.title)),
+      words(t.triage_summary)
+        ? h("div", { className: "sec" }, h("b", null, "Squall found: "), words(t.triage_summary), t.summary_cut ? h(Muted, null, " (cut to fit; the ticket has it all)") : null)
+        : null,
+      words(t.decision?.recommendation) ? h("div", { className: "sec" }, h("b", null, "Recommendation: "), words(t.decision.recommendation)) : null,
+      controls.appliedText ? h("div", { className: "sec" }, controls.appliedText) : null,
+      builds.length
+        ? h("div", { className: "sec" }, h("b", null, "Build tickets: "),
+            ...builds.flatMap((b, i) => [i ? SEP : null, h(TicketLink, { key: `${words(b.key)}-${i}`, ticket: b.key, url: b.url }), b.state ? ` ${words(b.state)}` : ""]).filter((n) => n != null && n !== ""))
+        : null,
+      controls.buttons.length
+        ? h(
+            "div",
+            { className: "nb-acts", role: "group", "aria-label": `Decision ${words(t.decision.n)}` },
+            controls.buttons.map((b) =>
+              h(
+                "button",
+                { key: b.answer, type: "button", className: b.recommended ? "nb-btn" : undefined, disabled: busy,
+                  onClick: () => act(() => customerDecisionPost(t, rooms, b.answer)) },
+                b.label,
+                b.recommended ? h("span", { className: "nb-recb" }, "recommended") : null,
+              ),
+            ),
+          )
+        : null,
+      reply.mode === "sent" ? h("div", { className: "sec" }, reply.sentText) : null,
+      reply.mode === "sending" ? h("div", { className: "nb-check" }, "A send of this reply started and did not finish: check the CRM thread before anything else.") : null,
+      reply.draft && reply.mode !== "sent"
+        ? h(
+            "div",
+            { className: "sec", "aria-label": "Draft reply" },
+            h("b", null, "Draft reply to the customer:"),
+            reply.unverified.length
+              ? h("div", { className: "nb-check" }, "Check before sending:", h("ul", null, reply.unverified.map((u, i) => h("li", { key: i }, u))))
+              : null,
+            h("div", { className: "nb-draft" }, reply.draft),
+            reply.mode === "draft" ? h(Muted, null, "Closeout's draft: it is approved and sent through Quistis's closeout, not here.") : null,
+          )
+        : null,
+      reply.mode === "approve"
+        ? h("div", { className: "nb-acts" },
+            h("button", { type: "button", className: "nb-btn", disabled: busy, onClick: () => act(() => replyApprovePost(t)) }, "Approve and send"))
+        : null,
+      h(CardConfirm, { owner: key }),
+      result
+        ? h(Muted, null, result.error ? `${result.status}: ${result.error}` : result.status === "sent"
+            ? "sent: Cid answers in the now-board channel with ok or error within a minute"
+            : result.status)
+        : null,
+      h("div", { className: "sec" }, h(TicketLink, { ticket: key, url: t.url }), words(t.title) ? ` ${words(t.title)}` : ""),
+    );
+  }
+
+  function CustomersTab({ snapshot, now }) {
+    const view = customersView(snapshot.customers_inbox, now);
+    return h(
+      "section",
+      { className: "nb-panel", "aria-label": "Customers" },
+      h(
+        "div",
+        { className: "nb-ph" },
+        h("h3", null, "Customers"),
+        h("span", { className: "c" }, view.available ? `${view.rows.length} open${view.asOf ? ` · list as of ${clockTime(view.asOf)}` : ""}` : ""),
+      ),
+      !view.available
+        ? h("div", { className: "nb-empty", role: "status" }, view.note)
+        : h(
+            "div",
+            { style: { padding: "9px" } },
+            view.rows.length
+              ? h("ul", { className: "nb-cust", style: { listStyle: "none", margin: 0, padding: 0 } },
+                  view.rows.map((row, i) => h(CustomerCard, { key: `${words(row.ticket.key)}-${i}`, row, rooms: snapshot.rooms, now })))
+              : h("div", { className: "nb-empty" }, "No open customer ticket older than a day."),
+            view.cutDeclined ? h("div", { className: "nb-note" }, `and ${view.cutDeclined} declined tickets not shown (board size)`) : null,
+          ),
+    );
+  }
+
   function useNow() {
     const [now, setNow] = React.useState(() => deps.clock());
     React.useEffect(() => {
@@ -1762,6 +2211,8 @@ function createComponents(React, deps) {
         ? h(Muted, null, "Waiting for the first board from the publisher.")
         : active === "now"
           ? h(NowTab, { snapshot: board.snapshot, now })
+          : active === "customers_inbox"
+          ? h(CustomersTab, { snapshot: board.snapshot, now })
           : active === "shipping"
             ? h("div", { className: "nb-ship" }, h(ShippingTab, { snapshot: board.snapshot, now }))
             : active === "health"

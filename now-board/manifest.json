@@ -2,5 +2,5 @@
   "id": "highwind.now-board",
   "name": "Now",
   "apiVersion": 1,
-  "description": "One page with both build lanes, the core agents and anything that needs you, read from the now-board channel's snapshot. Read-mostly: open links, nudge a lane or agent, answer a decision."
+  "description": "One page with both build lanes, the core agents and anything that needs you, read from the now-board channel's snapshot. Read-mostly: open links, nudge a lane or agent, answer a decision, approve a customer reply."
 }
