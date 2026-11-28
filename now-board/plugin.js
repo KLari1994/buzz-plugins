@@ -410,7 +410,7 @@ export function delivery(session, id, timers = globalThis, waitMs = DELIVERY_WAI
     const check = () => {
       const item = list(outbox.snapshot()).find((entry) => entry.event?.id === id);
       if (!item || item.delivery === "accepted" || item.delivery === "seen") finish({ ok: true });
-      else if (item.delivery === "failed") finish({ ok: false, status: "not sent", error: words(item.error) || "the relay refused it" });
+      else if (item.delivery === "failed") finish({ ok: false, status: "not sent", error: `relay refused: ${words(item.error) || "no reason given"}` });
       else if (item.delivery === "unknown") finish({ ok: false, status: "not confirmed", error: words(item.error) || "the relay did not answer" });
     };
     const unsubscribe = outbox.subscribe(check);
@@ -436,13 +436,17 @@ async function postAndConfirm(session, post, timers) {
   return outcome;
 }
 
+/** Why a send stopped at the confirm step; every "not sent" carries its reason. */
+export const CANCELLED = "cancelled: you did not confirm";
+
 /**
- * Ask, then post as the viewer and wait for the relay. Resolves { status: "sent" | "not sent" | "not confirmed" |
- * "failed", error? }: "sent" only once the relay took it. A declined confirm posts nothing.
+ * Ask (confirm may return a promise: the board's in-page confirm), then post as the viewer and wait for the relay.
+ * Resolves { status: "sent" | "not sent" | "not confirmed" | "failed", error? }: "sent" only once the relay took it.
+ * A declined confirm posts nothing.
  */
 export async function confirmAndPost(session, post, confirm, timers = globalThis) {
   const question = words(post.confirm) || `Post to ${post.room}: "${post.content}"?`;
-  if (!confirm(question)) return { status: "not sent" };
+  if ((await confirm(question)) !== true) return { status: "not sent", error: CANCELLED };
   const outcome = await postAndConfirm(session, post, timers);
   return outcome.ok ? { status: "sent" } : { status: outcome.status, error: outcome.error };
 }
@@ -710,7 +714,7 @@ export async function sendAnswers(session, items, rooms, picks, confirm, timers 
   const question = posts.length === 1
     ? posts[0].post.confirm
     : `Send ${posts.length} answers?\n${posts.map(({ post }) => post.confirm).join("\n")}`;
-  if (!confirm(question)) return { status: "not sent", sent: [] };
+  if ((await confirm(question)) !== true) return { status: "not sent", sent: [], error: CANCELLED };
   const sent = [];
   for (const { item, post } of posts) {
     const outcome = await postAndConfirm(session, post, timers);
@@ -1038,6 +1042,42 @@ function browserStorage() {
  * In-memory board: the newest accepted event and the last snapshot that parsed.
  * A newer event that does not parse sets `error` and keeps the last good snapshot.
  */
+/**
+ * The board's own confirm step. Buzz desktop runs plugins inside its Tauri WKWebView, whose UI delegate (wry 0.57)
+ * does not implement the JavaScript confirm panel, so window.confirm returns false at once with no dialog and every
+ * send read as cancelled (Kelc 11-26). `ask(owner, question)` shows the question in the page next to the button that
+ * asked and resolves true or false when Confirm or Cancel is clicked; a new ask cancels the one still open.
+ */
+export function createAskStore() {
+  let current = null;
+  const listeners = new Set();
+  const set = (value) => {
+    current = value;
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    snapshot: () => current,
+    ask(owner, question) {
+      current?.answer(false);
+      return new Promise((resolve) => {
+        const entry = {
+          owner,
+          question,
+          answer(ok) {
+            if (current === entry) set(null);
+            resolve(ok === true);
+          },
+        };
+        set(entry);
+      });
+    },
+  };
+}
+
 export function createBoardStore() {
   let state = Object.freeze({ snapshot: null, eventId: null, eventAt: null, error: null, readError: null, relay: "starting" });
   let newest;
@@ -1244,7 +1284,7 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-jobs{margin:2px 0 0;padding-left:1em;display:grid;gap:2px;font-size:12px;color:var(--mut);overflow-wrap:anywhere}
 .nb-ag.run{border-color:var(--grn-line)}.nb-ag.warn{border-color:var(--amb-line)}.nb-ag.bad{border-color:var(--red-line)}
 .nb-ag details summary{color:var(--mut);font-size:12px;cursor:pointer}
-.nb-lanes{padding:9px;display:grid;gap:8px}
+.nb-lanes{padding:9px;display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));align-items:start}
 .nb-lane{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--card);display:grid;gap:6px}
 .nb-lane .t{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .nb-lane .t .c{color:var(--mut);font-size:12px}
@@ -1259,6 +1299,9 @@ background:var(--bg);color:var(--txt);font:13px/1.45 Inter,system-ui,sans-serif;
 .nb-rows{margin:0;padding-left:1em;display:grid;gap:2px;font-size:12.5px}
 .nb-rows .bad{color:var(--red);font-weight:600}
 .nb-feed{padding:6px 10px;max-height:240px;overflow-y:auto}
+.nb-ask{border:1px solid var(--amb);border-radius:8px;margin:6px 9px;padding:8px 10px;background:var(--card);display:grid;gap:6px}
+.nb-ask .q{white-space:pre-wrap;overflow-wrap:anywhere}
+.nb-ask .b{display:flex;gap:8px;flex-wrap:wrap}
 .nb-ev{display:flex;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);font-size:12.5px}
 .nb-ev .tm{color:var(--mut);width:64px;flex:none}
 .nb-ev .tx{overflow-wrap:anywhere;min-width:0}
@@ -1313,14 +1356,35 @@ function createComponents(React, deps) {
     return h("span", { style: STYLE.muted }, children);
   }
 
-  async function post(build) {
+  // deps.confirm is for tests only; the page asks in place (never a native dialog, see createAskStore).
+  const asks = deps.asks ?? createAskStore();
+  const confirmFor = (owner) => deps.confirm ?? ((question) => asks.ask(owner, question));
+
+  async function post(build, owner) {
     let built;
     try {
       built = build();
     } catch (error) {
       return { status: "failed", error: error.message };
     }
-    return confirmAndPost(deps.relay.snapshot().session, built, deps.confirm);
+    return confirmAndPost(deps.relay.snapshot().session, built, confirmFor(owner));
+  }
+
+  /** The open question for `owner`, with Confirm and Cancel; nothing when no ask is open there. */
+  function ConfirmBar({ owner }) {
+    const ask = React.useSyncExternalStore(asks.subscribe, asks.snapshot, asks.snapshot);
+    if (!ask || ask.owner !== owner) return null;
+    return h(
+      "div",
+      { className: "nb-ask", role: "alertdialog", "aria-label": "Confirm send" },
+      h("div", { className: "q" }, ask.question),
+      h(
+        "div",
+        { className: "b" },
+        h("button", { type: "button", className: "nb-btn", onClick: () => ask.answer(true) }, "Confirm send"),
+        h("button", { type: "button", onClick: () => ask.answer(false) }, "Cancel"),
+      ),
+    );
   }
 
   function statusText(result) {
@@ -1343,7 +1407,7 @@ function createComponents(React, deps) {
           if (busy) return;
           setBusy(true);
           setResult({ status: "sending…" });
-          const outcome = await post(() => build(text));
+          const outcome = await post(() => build(text), label);
           setBusy(false);
           setResult(outcome);
           if (outcome.status === "sent") setText("");
@@ -1362,6 +1426,7 @@ function createComponents(React, deps) {
       }),
       h("button", { type: "submit", disabled: busy }, label),
       statusText(result),
+      h(ConfirmBar, { owner: label }),
     );
   }
 
@@ -1382,7 +1447,7 @@ function createComponents(React, deps) {
         h(
           "div",
           { className: "nb-brand" },
-          h("b", null, "SEVENTH HEAVEN"),
+          h("b", null, "KELCEE-OS"),
           h("span", null, `mission control · ${etClock(now)} ET`),
           h("span", null, snapshot ? `updated ${ageSince(generated, now)} ago (${clockTime(generated)})` : relay === "ready" ? "no board yet" : `relay ${relay}`),
           h(Tabs, { tabs, active, onSelect }),
@@ -1569,7 +1634,7 @@ function createComponents(React, deps) {
         const answer = answerFor(item);
         if (answer != null) answers[words(item.id)] = answer;
       }
-      const outcome = await sendAnswers(deps.relay.snapshot().session, open, rooms, answers, deps.confirm);
+      const outcome = await sendAnswers(deps.relay.snapshot().session, open, rooms, answers, confirmFor("decisions"));
       if (outcome.sent.length) dispatch({ type: "sent", entries: outcome.sent, at: deps.clock() });
       setBusy(false);
       setResult(outcome);
@@ -1620,6 +1685,7 @@ function createComponents(React, deps) {
             ? answered.map((entry, i) => h(AnsweredCard, { key: `${entry.id}-${i}`, entry, now }))
             : h("div", { className: "nb-empty" }, "Nothing answered from this board yet. Applied decisions stay in Tifa's chat."),
       ),
+      h(ConfirmBar, { owner: "decisions" }),
       h(
         "div",
         { className: "nb-foot" },
@@ -1788,9 +1854,9 @@ function createComponents(React, deps) {
       h(
         "div",
         { className: "nb-right" },
-        h(Agents, { board, rooms, now }),
         h(Lanes, { lanes: list(board.lanes), now }),
         h(Feed, { snapshot }),
+        h(Agents, { board, rooms, now }),
       ),
     );
   }
@@ -2228,7 +2294,6 @@ function createComponents(React, deps) {
 export function createNowPage(React, deps) {
   return createComponents(React, {
     clock: () => Math.floor(Date.now() / 1000),
-    confirm: (question) => globalThis.confirm?.(question) === true,
     ...deps,
     storage: deps.storage === undefined ? browserStorage() : deps.storage,
   });

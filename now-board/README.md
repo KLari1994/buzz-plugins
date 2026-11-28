@@ -14,10 +14,12 @@ Light and dark mode (Kelc 2026-11-25).
 - Registers one sidebar page, `Now`, a mission-control console (mockup v1, Kelc 2026-11-23; light or dark, below): a header of six
   stats (Needs you, Agents active, Board = cards running, VPS CPU, CRM CI from the lanes' PRs, Released today from
   `shipping`; "—" where the snapshot has no data, today VPS CPU), a Decisions panel on the left (Open / Answered,
-  one scrolling list of cards above a fixed footer), and on the right Agents (Active / All / Problems), Build lanes
-  (one slot per pane: green building, amber card held, red stuck, grey free) and a Live feed (merges and closed
-  tickets today, the last release, pages, stuck PRs). Text wraps instead of being cut, with the full text in a
-  details control in each lane slot; no text is under 12 px and muted text is at least 7:1 on every panel, in both themes. Stuck rows are red. Ages are
+  one scrolling list of cards above a fixed footer), and on the right, top to bottom: Build lanes, the two lanes
+  side by side (two columns; stacked when the column is narrower than two lanes; one slot per pane: green building,
+  amber card held, red stuck, grey free), the Live feed (merges and closed tickets today, the last release, pages,
+  stuck PRs), then Agents (Active / All / Problems). Order since Kelc 11-26 ("lanes side by side ... live feed
+  higher up"); before it was Agents, Build lanes (stacked), Live feed. Text wraps instead of being cut, with the full text in the
+  hover title; no text is under 12 px and muted text is at least 7:1 on every panel, in both themes. Stuck rows are red. Ages are
   computed from absolute times and refresh every 30 s; a board older than 3 min shows "board stale since HH:MM".
   The Shipping, Health, Brief and Pipeline tabs appear only when the snapshot has their key; Now is the default tab
   and the stale banner and age show on every tab.
@@ -65,9 +67,13 @@ Light and dark mode (Kelc 2026-11-25).
   muted text 7:1: `test.mjs` computes each pair with the WCAG 2 contrast formula.
 
 ## Actions (safe only)
-Every post asks a one-line confirm first and shows sent / not sent / not confirmed / failed. It posts as the
+Every post asks first, in the page: the question shows under the button with Confirm send and Cancel. Never a
+native dialog: Buzz desktop's WKWebView (Tauri, wry 0.57) has no JavaScript confirm panel, so `window.confirm`
+returned false at once with no dialog and every answer read "not sent" (Kelc 11-26; a test fails on any
+`window.confirm`/`alert`/`prompt`). It shows sent / not sent / not confirmed / failed, and "not sent" always says
+why: "Pick an answer first", "cancelled: you did not confirm", or "relay refused: <reason>". It posts as the
 viewer. `messages.send` only queues (it returns the event id); "sent" means the relay took it, read from that
-id's entry in `session.outbox` ("accepted" or "seen"). The relay refusing it is "not sent: <reason>"; no answer
+id's entry in `session.outbox` ("accepted" or "seen"). The relay refusing it is "not sent: relay refused: <reason>"; no answer
 in 20 s, or a Buzz without `session.outbox`, is "not confirmed: <reason>"; Buzz refusing the send itself (no write
 access, empty text) is "failed: <reason>".
 - Open the ticket, PR or card link (http(s) only, new window).
@@ -75,7 +81,7 @@ access, empty text) is "failed: <reason>".
   `lane-say` and replies in thread.
 - Agent nudge: `@<Name> <text>` mentioning the agent, in `rooms[agent.room]`.
 - Decision answers, in a batch: pick an option (click, or J/K to move and A–H to pick), a reply code or a typed
-  answer on any number of cards (R takes every recommendation), then `Send N answers` (or Enter). One confirm lists
+  answer on any number of cards (R takes every recommendation), then `Send N answers` (or Enter). One in-page confirm lists
   every answer and what it approves; each fills `reply.template` (`Decision 467: <answer>` -> `Decision 467: a`) and posts in
   `rooms[reply.room]`, mentioning `reply.mention`, the same line as a chat reply. One answer that does not build
   sends none. Answers post one at a time, each waiting for the relay; the first the relay does not take stops the
