@@ -1771,7 +1771,7 @@ function createComponents(React, deps) {
     const panes = list(lane.panes);
     const stuckPanes = stuckFirst(panes).filter((p) => p.stuck);
     const prs = stuckFirst(lane.prs);
-    const leadUp = lead.state === "up";
+    const leadUp = ["up", "headless"].includes(lead.state);
     return h(
       "div",
       { className: "nb-lane", "aria-label": words(lane.name) || words(lane.lane) },
@@ -1779,7 +1779,7 @@ function createComponents(React, deps) {
         "div",
         { className: "t" },
         h("b", null, h("span", { className: `nb-dot ${leadUp ? "grn" : "red"}` }), words(lane.name) || words(lane.lane)),
-        h("span", { className: "c" }, `${counts.working ?? "?"}/${counts.panes ?? "?"} panes working · ${counts.prs ?? "?"} open PRs · ready ${counts.ready_free ?? "?"} free / ${counts.ready_blocked ?? "?"} blocked`),
+        h("span", { className: "c" }, `${isObject(lane.headless) ? words(lane.headless.text) || "headless running unknown" : `${counts.working ?? "?"}/${counts.panes ?? "?"} panes working`} · ${counts.prs ?? "?"} open PRs · ready ${counts.ready_free ?? "?"} free / ${counts.ready_blocked ?? "?"} blocked`),
       ),
       h(
         "div",
